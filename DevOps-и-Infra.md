@@ -148,7 +148,31 @@ Ansible инструмент автоматизации (воспроизвод�
 В таком контуре Ansible полезен как “практичный мост” между secret-хранилищем (Ansible Vault) и Kubernetes Secrets.
 
 # Helm и Helmfile
-Для Helm/Helmfile важны три вещи:
+Каталог `helm/` содержит локальные Helm charts (пакеты Helm) для сервисов и инфраструктурных компонентов. В общем потоке деплоя именно отсюда берутся шаблоны Kubernetes ресурсов, которые потом параметризуются значениями из `environments/`. Список релизов и привязка к окружению задаются в `helmfile.*`, после чего выполняется применение в кластер.
+```text
+helm/
+├─ account-api/
+│  ├─ templates/
+│  │  ├─ config-map.yaml
+│  │  ├─ deployment.yaml
+│  │  ├─ ingress.yaml
+│  │  └─ service.yaml
+│  ├─ Chart.yaml
+│  └─ values.yaml
+├─ cluster-issuers/
+│  ├─ templates/
+│  │  └─ cluster-issuers.yaml
+│  ├─ Chart.yaml
+│  └─ values.yaml
+└─ postgres/
+   ├─ templates/
+   │  ├─ service.yaml
+   │  └─ statefulset.yaml
+   ├─ Chart.yaml
+   └─ values.yaml
+```
+
+Но обычно важны три вещи:
 - `helm/` (charts сервисов и зависимостей);
 - `environments/` (values по окружениям);
 - `helmfile.*` (список релизов и их привязка к окружениям, например, `dev`, `stage`, `cluster`).
