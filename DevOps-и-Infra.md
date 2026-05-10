@@ -771,6 +771,105 @@ prometheus:
   enabled: true
 ```
 
+### ClusterIssuer как часть TLS-контура
+`ClusterIssuer` представляет собой кластерный ресурс cert-manager, который описывает способ выпуска сертификатов. Практический смысл состоит в том, что правила выпуска сертификатов настраиваются один раз на кластер, а сервисные `Ingress` ресурсы только ссылаются на нужный issuer через аннотацию.
+
+В данном infra-шаблоне для этого есть отдельный Helm chart:
+```text
+helm/cluster-issuers/
+├─ Chart.yaml
+├─ values.yaml
+└─ templates/
+   └─ cluster-issuers.yaml
+```
+
+Файл `helm/cluster-issuers/values.yaml` содержит минимальные параметры:
+```yaml
+email: ""
+
+ingressClassName: traefik
+```
+
+Файл `helm/cluster-issuers/templates/cluster-issuers.yaml` создаёт два кластерных issuer ресурса:
+
+1. `letsencrypt-staging`: issuer для проверки схемы выпуска сертификатов через staging-контур Let’s Encrypt;
+2. `letsencrypt-prod`: issuer для выпуска рабочих сертификатов через production-контур Let’s Encrypt.
+
+Оба issuer ресурса используют ACME HTTP-01 challenge и `ingressClassName`, который передаётся через values. Это означает, что для успешного выпуска сертификата внешний HTTP-трафик на порт `80` должен доходить до Ingress Controller.
+
+Схематически это выглядит следующим образом:
+```text
+Ingress -> cert-manager annotation -> ClusterIssuer -> ACME/self-signed/CA -> TLS Secret -> Ingress TLS
+```
+
+На практике цепочка работает следующим образом:
+1. `cert-manager` устанавливается как кластерный компонент;
+2. Helm release `cluster-issuers` создаёт `ClusterIssuer` ресурсы в кластере;
+3. сервисный `Ingress` получает аннотацию `cert-manager.io/cluster-issuer`;
+4. `Ingress` содержит блок `spec.tls` с именем Kubernetes Secret для сертификата;
+5. cert-manager видит `Ingress`, создаёт или обновляет `Certificate` и обращается к указанному `ClusterIssuer`;
+6. `ClusterIssuer` запускает ACME challenge для публичного домена;
+7. после успешной проверки cert-manager создаёт `Secret` типа `kubernetes.io/tls`;
+8. Ingress Controller использует этот Secret для HTTPS.
+
+В `helmfile.cluster.yaml.gotmpl` release для `cluster-issuers` уже описан рядом с `cert-manager`:
+```yaml
+releases:
+  - name: cert-manager
+    namespace: cert-manager
+    createNamespace: true
+    chart: oci://quay.io/jetstack/charts/cert-manager
+    version: v1.20.2
+    values:
+      - crds:
+          enabled: true
+
+  - name: cluster-issuers
+    namespace: cert-manager
+    chart: helm/cluster-issuers
+    needs:
+      - cert-manager/cert-manager
+    values:
+      - email: {{ requiredEnv "LE_EMAIL" | quote }}
+        ingressClassName: traefik
+```
+
+Значение `LE_EMAIL` должно передаваться как переменная окружения при применении кластерного Helmfile. В Git не нужно хранить реальный email, токены или другие чувствительные значения.
+
+```bash
+export LE_EMAIL="CHANGE_ME_EMAIL"
+helmfile -f helmfile.cluster.yaml.gotmpl apply
+```
+
+`CHANGE_ME_EMAIL` здесь представляет собой шаблонное значение. Для реального контура нужно использовать технический email, который допустимо применять для уведомлений Let’s Encrypt.
+
+Сервисный `Ingress` не выпускает сертификат сам. Он только содержит аннотацию и имя TLS Secret. Например, в values сервиса это выглядит так:
+```yaml
+ingress:
+  enabled: true
+  className: traefik
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+  tls:
+    enabled: true
+    secretName: dev-darmoise-example-com-tls
+```
+
+В шаблоне `helm/account-api/templates/ingress.yaml` эти значения попадают в `metadata.annotations` и `spec.tls`:
+```yaml
+metadata:
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+spec:
+  ingressClassName: traefik
+  tls:
+    - hosts:
+        - dev.darmoise.example.com
+      secretName: dev-darmoise-example-com-tls
+```
+
+Важно понимать, что `ClusterIssuer` отвечает за способ выпуска сертификата, а `tls.secretName` отвечает только за имя Kubernetes Secret, куда cert-manager положит готовый сертификат и приватный ключ.
+
 ## Let’s Encrypt
 Let’s Encrypt не выдаёт сертификаты на `.local`, поэтому для публичного домена используются `ClusterIssuer` с HTTP-01 или DNS-01.
 
