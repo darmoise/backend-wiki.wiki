@@ -44,7 +44,7 @@ export NS="$NS_DEV"   # для stage: export NS="$NS_STAGE"
 infra/
 ├─ README.md
 ├─ helm/                                      # локальные Helm charts сервисов и зависимостей
-│  ├─ easychat/                               # Helm chart приложения easychat
+│  ├─ account-api/                            # Helm chart приложения easychat
 │  │  ├─ Chart.yaml
 │  │  ├─ values.yaml
 │  │  └─ templates/
