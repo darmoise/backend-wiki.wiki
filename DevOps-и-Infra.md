@@ -246,7 +246,7 @@ resources:
 revisionHistoryLimit: 3
 ```
 
-## Deployment
+### Deployment
 В файле `helm/account-api/templates/deployment.yaml` представлен `Deployment`, который:
 - подставляет образ `image.repository:image.tag`;
 - подключает `imagePullSecrets` для приватного реестра (GHCR);
@@ -323,7 +323,7 @@ spec:
           {{- end }}
 ```
 
-## Service
+### Service
 В файле `helm/account-api/templates/service.yaml` представлен `Service`, который:
 - даёт стабильное DNS-имя внутри кластера: `account-api.<namespace>.svc.cluster.local`;
 - выбирает Pod’ы по `selector` (главное место, где часто ломается связь);
@@ -346,7 +346,7 @@ spec:
       targetPort: {{ .Values.service.targetPort }}
 ```
 
-## Ingress
+### Ingress
 Представляет собой правила маршрутизации по host/path, начинает работать только когда в кластере есть **Ingress Controller** (например, Traefik или ingress-nginx), который читает Ingress-ресурсы и настраивает проксирование.
 
 В файле `helm/account-api/templates/ingress.yaml` представлен пример ingress:
@@ -388,7 +388,7 @@ kubectl -n "$NS" get ingress "$APP"
 kubectl -n "$NS" describe ingress "$APP"
 ```
 
-## ConfigMap
+### ConfigMap
 В файле `helm/account-api/templates/config-map.yaml` представлен `ConfigMap`, который включается только если в values задан `env:` (и тогда подключается через `envFrom.configMapRef`):
 ```yaml
 {{- if .Values.env }}
@@ -465,57 +465,7 @@ image:
   tag: {{ requiredEnv "IMAGE_TAG" | quote }}
 ```
 
-## Traefik как Ingress Controller
-Если в кластере нет встроенного Ingress Controller, его поднимают отдельным релизом (часто в namespace `traefik`), а сервисы используют `ingress.className: traefik`.
-
-В файле `environments/dev/traefik.values.yaml` представлен пример для `traefik`:
-```yaml
-service:
-  type: ClusterIP
-
-ingressClass:
-  enabled: true
-  isDefaultClass: false
-  name: traefik
-
-providers:
-  kubernetesIngress:
-    enabled: true
-
-updateStrategy:
-  type: Recreate
-
-ports:
-  web:
-    hostPort: 80
-    expose:
-      default: true
-    exposedPort: 80
-    protocol: TCP
-
-  websecure:
-    hostPort: 443
-    expose:
-      default: true
-    exposedPort: 443
-    protocol: TCP
-
-additionalArguments:
-  - "--entrypoints.web.http.redirections.entrypoint.to=:443"
-  - "--entrypoints.web.http.redirections.entrypoint.scheme=https"
-  - "--entrypoints.web.http.redirections.entrypoint.permanent=true"
-```
-
-Ключевые моменты:
-- `hostPort: 80/443` пробрасывает порты ноды напрямую в Traefik Pod (удобно на single-node кластере без внешнего load balancer).
-- `updateStrategy: Recreate` помогает избежать конфликтов на single-node при обновлении Pod’а с занятыми `hostPort`.
-- `additionalArguments` настраивает redirect HTTP → HTTPS на уровне entrypoint (это надёжный способ для базового редиректа в Traefik).
-
-**Проверки:**
-- `kubectl -n traefik get pods`
-- `kubectl -n traefik logs -l app.kubernetes.io/name=traefik --tail=200`
-
-## Postgres (StatefulSet + PVC)
+## Chart Postgres (StatefulSet + PVC)
 База данных представляет stateful-компонент (типовой вариант представляет собой `StatefulSet` + `volumeClaimTemplates`, чтобы у Pod’а был свой PVC).
 
 В файле `environments/dev/postgres.values.yaml` представлен `Values` для Postgres (обычно он небольшой):
@@ -651,23 +601,7 @@ releases:
       - environments/stage/account-api.image.values.yaml.gotmpl
 ```
 
-# Контроллер Ingress и TLS
-Когда сервис нужно открыть наружу, одного `Service` обычно недостаточно, так как необходимо описать правила входящего HTTP/HTTPS-трафика, обеспечить компонент, который эти правила применит, и настроить TLS для безопасного соединения.
-
-В Kubernetes эти задачи распределены между `Ingress`, `Ingress Controller` и механизмом управления сертификатами:
-- **Ingress**: ресурс Kubernetes с правилами маршрутизации (host/path → Service).
-- **Ingress Controller**: компонент кластера, который эти правила реально исполняет (Traefik, ingress-nginx и т.д.).
-- **TLS**: сертификаты и их выпуск/обновление (cert-manager или вручную).
-
-Важно понимать, что сам по себе `Ingress` только описывает правила: если в кластере нет Ingress Controller, применять эти правила будет некому, и внешний трафик до сервиса не дойдет.
-
-## Ingress Controller
-Обычно выбирают один controller на кластер, наиболее популярные это **Traefik** (часто удобен в k3s и хорошо дружит с ingress) или **ingress-nginx** (распространённый вариант, в данный момент не обновляется).
-
-Ingress должен явно попадать в controller через `ingressClassName: traefik` (предпочтительно) или через аннотацию `kubernetes.io/ingress.class: traefik` (старый вариант, но встречается).
-
-## Helmfile
-
+## Кластерный Helmfile
 Обычно кластерные компоненты (controller, cert-manager, monitoring) ставят отдельным `helmfile.cluster.yaml` и применяют один раз на кластер:
 
 В файле `helmfile.cluster.yaml.gotmpl` представлен пример:
@@ -685,14 +619,14 @@ releases:
   - name: traefik
     namespace: kube-system
     chart: traefik/traefik
-    # version: 26.0.0   # needs verification: пример версии, перед применением нужно проверить актуальную
+    version: 26.0.0
     values:
       - environments/cluster/traefik.values.yaml
 
   - name: cert-manager
     namespace: cert-manager
     chart: jetstack/cert-manager
-    # version: v1.14.5   # needs verification: пример версии, перед применением нужно проверить актуальную
+    version: v1.14.5 
     values:
       - environments/cluster/cert-manager.values.yaml
     set:
@@ -702,7 +636,7 @@ releases:
   - name: monitoring
     namespace: monitoring
     chart: prometheus-community/kube-prometheus-stack
-    # version: 60.0.0   # needs verification: пример версии, перед применением нужно проверить актуальную
+    version: 60.0.0
     values:
       - environments/cluster/monitoring.values.yaml
 ```
@@ -756,6 +690,71 @@ ingressClass:
   isDefaultClass: true
   name: traefik
 ```
+
+# Контроллер Ingress и TLS
+Когда сервис нужно открыть наружу, одного `Service` обычно недостаточно, так как необходимо описать правила входящего HTTP/HTTPS-трафика, обеспечить компонент, который эти правила применит, и настроить TLS для безопасного соединения.
+
+В Kubernetes эти задачи распределены между `Ingress`, `Ingress Controller` и механизмом управления сертификатами:
+- **Ingress**: ресурс Kubernetes с правилами маршрутизации (host/path → Service).
+- **Ingress Controller**: компонент кластера, который эти правила реально исполняет (Traefik, ingress-nginx и т.д.).
+- **TLS**: сертификаты и их выпуск/обновление (cert-manager или вручную).
+
+Важно понимать, что сам по себе `Ingress` только описывает правила: если в кластере нет Ingress Controller, применять эти правила будет некому, и внешний трафик до сервиса не дойдет.
+
+## Ingress Controller
+Обычно выбирают один controller на кластер, наиболее популярные это **Traefik** (часто удобен в k3s и хорошо дружит с ingress) или **ingress-nginx** (распространённый вариант, в данный момент не обновляется).
+
+Ingress должен явно попадать в controller через `ingressClassName: traefik` (предпочтительно) или через аннотацию `kubernetes.io/ingress.class: traefik` (старый вариант, но встречается).
+
+### Traefik как Ingress Controller
+Если в кластере нет встроенного Ingress Controller, его поднимают отдельным релизом (часто в namespace `traefik`), а сервисы используют `ingress.className: traefik`.
+
+В файле `environments/dev/traefik.values.yaml` представлен пример для `traefik`:
+```yaml
+service:
+  type: ClusterIP
+
+ingressClass:
+  enabled: true
+  isDefaultClass: false
+  name: traefik
+
+providers:
+  kubernetesIngress:
+    enabled: true
+
+updateStrategy:
+  type: Recreate
+
+ports:
+  web:
+    hostPort: 80
+    expose:
+      default: true
+    exposedPort: 80
+    protocol: TCP
+
+  websecure:
+    hostPort: 443
+    expose:
+      default: true
+    exposedPort: 443
+    protocol: TCP
+
+additionalArguments:
+  - "--entrypoints.web.http.redirections.entrypoint.to=:443"
+  - "--entrypoints.web.http.redirections.entrypoint.scheme=https"
+  - "--entrypoints.web.http.redirections.entrypoint.permanent=true"
+```
+
+Ключевые моменты:
+- `hostPort: 80/443` пробрасывает порты ноды напрямую в Traefik Pod (удобно на single-node кластере без внешнего load balancer).
+- `updateStrategy: Recreate` помогает избежать конфликтов на single-node при обновлении Pod’а с занятыми `hostPort`.
+- `additionalArguments` настраивает redirect HTTP → HTTPS на уровне entrypoint (это надёжный способ для базового редиректа в Traefik).
+
+**Проверки:**
+- `kubectl -n traefik get pods`
+- `kubectl -n traefik logs -l app.kubernetes.io/name=traefik --tail=200`
 
 ## TLS
 TLS в Kubernetes обычно состоит из двух частей: сам сертификат хранится в `Secret` с типом `kubernetes.io/tls`, а его выпуск и обновление могут выполняться вручную, через `cert-manager` или внешнюю систему управления сертификатами.
@@ -870,7 +869,7 @@ spec:
 
 Важно понимать, что `ClusterIssuer` отвечает за способ выпуска сертификата, а `tls.secretName` отвечает только за имя Kubernetes Secret, куда cert-manager положит готовый сертификат и приватный ключ.
 
-## Let’s Encrypt
+### Let’s Encrypt
 Let’s Encrypt не выдаёт сертификаты на `.local`, поэтому для публичного домена используются `ClusterIssuer` с HTTP-01 или DNS-01.
 
 Ниже представлен пример HTTP-01 (Traefik):
@@ -934,7 +933,7 @@ ingress:
     secretName: account-api-dev-tls
 ```
 
-## Istio и service mesh
+## Ingress Controller vs Service Mesh
 
 Istio представлет собой сервисную сетка (service mesh) управление трафиком **между сервисами внутри кластера** (mTLS, политики, ретраи, лимиты, наблюдаемость).
 
@@ -1204,9 +1203,9 @@ metadata:
   namespace: {{ k8s_namespace }}
 type: Opaque
 stringData:
-{% for k, v in secrets.items() %}
+  {% for k, v in secrets.items() %}
   {{ k }}: "{{ v }}"
-{% endfor %}
+  {% endfor %}
 ```
 
 ## Применение через Playbook
