@@ -1,6 +1,6 @@
 В примерах используются следующие **обозначения**:
 
-1. Имена сервисов: `account-service`, `transaction-service`, `auth-service`;
+1. Имена сервисов: `account-api`, `transaction-service`, `auth-service`;
 2. Окружения: `dev` и `stage`;
 3. Домен для примеров: `darmoise.local`;
 4. Namespace для окружения: `dev` и `stage`.
@@ -10,7 +10,7 @@
 ```bash
 export NS_DEV=dev
 export NS_STAGE=stage
-export APP=account-service
+export APP=easychat
 
 # текущий namespace для команд в тексте
 export NS="$NS_DEV"   # для stage: export NS="$NS_STAGE"
@@ -44,7 +44,7 @@ export NS="$NS_DEV"   # для stage: export NS="$NS_STAGE"
 infra/
 ├─ README.md
 ├─ helm/                                      # локальные Helm charts сервисов и зависимостей
-│  ├─ account-service/                        # Helm chart приложения account-service
+│  ├─ easychat/                               # Helm chart приложения easychat
 │  │  ├─ Chart.yaml
 │  │  ├─ values.yaml
 │  │  └─ templates/
@@ -68,13 +68,13 @@ infra/
 │
 ├─ environments/                              # values-файлы окружений dev/stage
 │  ├─ dev/
-│  │  ├─ account-service.values.yaml
+│  │  ├─ account-api.values.yaml
 │  │  ├─ postgres.values.yaml
 │  │  └─ traefik.values.yaml
 │  │
 │  └─ stage/
-│     ├─ account-service.values.yaml
-│     ├─ account-service.image.values.yaml.gotmpl
+│     ├─ account-api.values.yaml
+│     ├─ account-api.image.values.yaml.gotmpl
 │     ├─ postgres.values.yaml
 │     └─ traefik.values.yaml
 │
@@ -102,11 +102,11 @@ infra/
 │
 ├─ secrets/                                   # Kubernetes Secret-манифесты и шаблоны
 │  ├─ dev/
-│  │  ├─ account-service.secret.template.yaml
+│  │  ├─ account-api.secret.template.yaml
 │  │  └─ postgres.secret.template.yaml
 │  │
 │  └─ stage/
-│     ├─ account-service.secret.template.yaml
+│     ├─ account-api.secret.template.yaml
 │     └─ postgres.secret.template.yaml
 │
 ├─ scripts/                                   # повторяемые команды diff/deploy/apply-secrets
@@ -159,12 +159,14 @@ Helm обычно используют для двух вещей:
 2. **Установка и обновление компонентов как пакетов.**
    Helm работает как пакетный менеджер для k8s, ставит и обновляет chart’ы из Helm-репозиториев (HTTP) или OCI-реестров, поддерживает зависимости (`dependencies`), версии и управление релизами (install/upgrade/rollback).
 
-Если сервисный chart зависит от другого chart (например, общий “sidecar” или библиотечный chart), зависимости описываются в `Chart.yaml`:
+Если сервисный chart зависит от другого chart (например, общий “sidecar” или библиотечный chart), зависимости описываются в `dependencies`, ниже пример `helm/account-api/Chart.yaml`:
 ```yaml
-# helm/account-service/Chart.yaml
 apiVersion: v2
-name: account-service
+name: account-api
 version: 0.1.0
+description: Generic Helm chart for account-api Spring Boot services
+type: application
+appVersion: "0.0.1"
 
 dependencies:
   - name: some-dependency
@@ -174,14 +176,14 @@ dependencies:
 
 Дальше зависимости подтягиваются командой:
 ```bash
-helm dependency update helm/account-service
+helm dependency update helm/eastchat-service
 ```
 
 ## Chart сервиса (values и шаблоны)
-Ниже представлен файл `helm/account-service/values.yaml` с каркасом chart’а, содержащий `Deployment + Service + Ingress + ConfigMap`, с опциями для `imagePullSecrets`, `probes`, `resources`, `envFrom` и `secretRef`:
+Ниже представлен файл `helm/account-api/values.yaml` с каркасом chart’а, содержащий `Deployment + Service + Ingress + ConfigMap`, с опциями для `imagePullSecrets`, `probes`, `resources`, `envFrom` и `secretRef`:
 ```yaml
 app:
-  name: account-service
+  name: account-api
 
 replicaCount: 1
 
@@ -212,7 +214,7 @@ secret:
 ingress:
   enabled: true
   className: traefik
-  host: account-service.dev.darmoise.local
+  host: account-api.dev.darmoise.local
   path: /
   pathType: Prefix
   annotations: {}
@@ -245,7 +247,7 @@ revisionHistoryLimit: 3
 ```
 
 ## Deployment
-В файле `helm/account-service/templates/deployment.yaml` представлен `Deployment`, который:
+В файле `helm/account-api/templates/deployment.yaml` представлен `Deployment`, который:
 - подставляет образ `image.repository:image.tag`;
 - подключает `imagePullSecrets` для приватного реестра (GHCR);
 - включает probes при `probes.enabled=true`;
@@ -322,8 +324,8 @@ spec:
 ```
 
 ## Service
-В файле `helm/account-service/templates/service.yaml` представлен `Service`, который:
-- даёт стабильное DNS-имя внутри кластера: `account-service.<namespace>.svc.cluster.local`;
+В файле `helm/account-api/templates/service.yaml` представлен `Service`, который:
+- даёт стабильное DNS-имя внутри кластера: `account-api.<namespace>.svc.cluster.local`;
 - выбирает Pod’ы по `selector` (главное место, где часто ломается связь);
 - публикует порт `service.port` и маппит его на порт контейнера `targetPort`.
 
@@ -347,7 +349,7 @@ spec:
 ## Ingress
 Представляет собой правила маршрутизации по host/path, начинает работать только когда в кластере есть **Ingress Controller** (например, Traefik или ingress-nginx), который читает Ingress-ресурсы и настраивает проксирование.
 
-В файле `helm/account-service/templates/ingress.yaml` представлен пример ingress:
+В файле `helm/account-api/templates/ingress.yaml` представлен пример ingress:
 ```yaml
 {{- if .Values.ingress.enabled }}
 apiVersion: networking.k8s.io/v1
@@ -387,7 +389,7 @@ kubectl -n "$NS" describe ingress "$APP"
 ```
 
 ## ConfigMap
-В файле `helm/account-service/templates/config-map.yaml` представлен `ConfigMap`, который включается только если в values задан `env:` (и тогда подключается через `envFrom.configMapRef`):
+В файле `helm/account-api/templates/config-map.yaml` представлен `ConfigMap`, который включается только если в values задан `env:` (и тогда подключается через `envFrom.configMapRef`):
 ```yaml
 {{- if .Values.env }}
 apiVersion: v1
@@ -406,17 +408,17 @@ data:
 Изменения ConfigMap/Secret через `envFrom` обычно требуют перезапуска Pod’ов (rollout), иначе старые Pod’ы остаются с прежними env.
 
 ## Values по окружениям (dev и stage)
-Окружение задаётся отдельным файлом в `environments/<env>/...values.yaml` (например, `environments/dev/account-service.values.yaml`), это позволяет:
+Окружение задаётся отдельным файлом в `environments/<env>/...values.yaml` (например, `environments/dev/account-api.values.yaml`), это позволяет:
 - держать шаблоны (chart) общими;
 - держать параметры окружения отдельно (hosts, ресурсы, внешние зависимости).
 
 **_Пример:_**
 ```yaml
 app:
-  name: account-service
+  name: account-api
 
 image:
-  repository: ghcr.io/darmoise/account-service
+  repository: ghcr.io/darmoise/account-api
   tag: latest
   pullPolicy: Always
 
@@ -427,14 +429,14 @@ service:
 container:
   port: 8080
 
-configMapName: account-service-config
+configMapName: account-api-config
 
 secret:
   enabled: true
-  name: account-service-secret
+  name: account-api-secret
 
 env:
-  SPRING_APPLICATION_NAME: "account-service"
+  SPRING_APPLICATION_NAME: "account-api"
   SPRING_DATASOURCE_URL: "jdbc:postgresql://postgres:5432/postgres"
   SPRING_DATASOURCE_USERNAME: "username"
   # остальные переменные оформляются так же (ключ -> строковое значение)
@@ -442,13 +444,13 @@ env:
 ingress:
   enabled: true
   className: traefik
-  host: account-service.dev.darmoise.local
+  host: account-api.dev.darmoise.local
   path: /
   pathType: Prefix
   annotations: {}
   tls:
     enabled: true
-    secretName: account-service-dev-tls
+    secretName: account-api-dev-tls
 
 probes:
   enabled: true
@@ -456,7 +458,7 @@ probes:
 
 Stage обычно получает **тот же набор параметров**, но другой `host`, другую политику pull и другой `image.tag` (через promotion).
 
-Пример `environments/stage/account-service.image.values.yaml.gotmpl`:
+Пример `environments/stage/account-api.image.values.yaml.gotmpl`:
 
 ```yaml
 image:
@@ -607,19 +609,19 @@ releases:
       - environments/dev/traefik.values.yaml
 
   - name: postgres
-    namespace: dev
+    namespace: easychat-dev
     chart: ./helm/postgres
     values:
       - environments/dev/postgres.values.yaml
 
-  - name: account-service
-    namespace: dev
-    chart: ./helm/account-service
+  - name: account-api-service
+    namespace: easychat-dev
+    chart: ./helm/account-api
     needs:
       - traefik/traefik
       - dev/postgres
     values:
-      - environments/dev/account-service.values.yaml
+      - environments/dev/account-api.values.yaml
 ```
 
 **_Пример `helmfile.stage.yaml` (stage):_**
@@ -634,19 +636,19 @@ helmDefaults:
 
 releases:
   - name: postgres
-    namespace: stage
+    namespace: easychat-stage
     chart: ./helm/postgres
     values:
       - environments/stage/postgres.values.yaml
 
-  - name: account-service
-    namespace: stage
-    chart: ./helm/account-service
+  - name: account-api
+    namespace: easychat-stage
+    chart: ./helm/account-api
     needs:
       - stage/postgres
     values:
-      - environments/stage/account-service.values.yaml
-      - environments/stage/account-service.image.values.yaml.gotmpl
+      - environments/stage/account-api.values.yaml
+      - environments/stage/account-api.image.values.yaml.gotmpl
 ```
 
 # Контроллер Ingress и TLS
@@ -821,16 +823,16 @@ spec:
       secretName: {{ .Values.ingress.tls.secretName | quote }}
 ```
 
-В файле `environments/dev/account-service.values.yaml` представлена конфигурация Ingress для `account-service` в окружении `dev` (сервис открывается по внешнему домену, TLS включен, а сертификат выпускается через `ClusterIssuer`).
+В файле `environments/dev/account-api.values.yaml` представлена конфигурация Ingress для `account-api` в окружении `dev` (сервис открывается по внешнему домену, TLS включен, а сертификат выпускается через `ClusterIssuer`).
 
 ```yaml
 ingress:
   enabled: true
-  host: account-service.dev.example.com
+  host: account-api.dev.example.com
   tls:
     enabled: true
     clusterIssuer: letsencrypt-prod
-    secretName: account-service-dev-tls
+    secretName: account-api-dev-tls
 ```
 
 ## Istio и service mesh
@@ -884,9 +886,9 @@ kubectl -n monitoring port-forward svc/monitoring-grafana 3000:80
 ## Сбор метрик из сервисов
 Для сбора метрик можно использовать Prometheus Operator + `ServiceMonitor`.
 
-В таком случае сервис `account-service` публикует метрики на HTTP endpoint (например `/actuator/prometheus`), затем ServiceMonitor сообщает Prometheus, что нужно смапать namespace -> service -> label.
+В таком случае сервис `account-api` публикует метрики на HTTP endpoint (например `/actuator/prometheus`), затем ServiceMonitor сообщает Prometheus, что нужно смапать namespace -> service -> label.
 
-В файле `helm/account-service/templates/servicemonitor.yaml` представлен пример `ServiceMonitor`:
+В файле `helm/account-api/templates/servicemonitor.yaml` представлен пример `ServiceMonitor`:
 ```yaml
 {{- if .Values.monitoring.serviceMonitor.enabled }}
 apiVersion: monitoring.coreos.com/v1
@@ -909,7 +911,7 @@ spec:
 {{- end }}
 ```
 
-В файле `environments/dev/account-service.values.yaml` представлены values:
+В файле `environments/dev/account-api.values.yaml` представлены values:
 ```yaml
 monitoring:
   serviceMonitor:
@@ -939,7 +941,7 @@ Grafana представляет собой интерфейс для постр
 
 Ниже представлены часто используемые запросы Prometheus (PromQL) для первых панелей в Grafana:
 - “жив ли сервис”:
-    - `up{namespace="$NS", pod=~"account-service.*"}`
+    - `up{namespace="$NS", pod=~"account-api.*"}`
 - “нагрузка (RPS)” (если есть `http_server_requests_seconds_count`):
     - `sum(rate(http_server_requests_seconds_count{namespace="$NS"}[5m]))`
 - “latency p95” (если есть histogram `*_bucket`):
@@ -959,12 +961,12 @@ Grafana представляет собой интерфейс для постр
 Важно помнить, что Jenkins Credentials и Kubernetes Secret решают разные задачи и не заменяют друг друга. Credentials нужны Jenkins во время сборки/деплоя (доступ к Git, registry, kubeconfig и т.п.), а Secret нужен уже приложению внутри Kubernetes (пароли, ключи, строки подключения и т.п.).
 
 ## Шаблон Secret
-В файле `secrets/templates/account-service.secret.template.yaml` представлен шаблон секретов для сервиса:
+В файле `secrets/templates/account-api.secret.template.yaml` представлен шаблон секретов для сервиса:
 ```yaml
 apiVersion: v1
 kind: Secret
 metadata:
-  name: account-service-secrets
+  name: account-api-secrets
 type: Opaque
 stringData:
   DB_PASSWORD: ""
@@ -1083,8 +1085,8 @@ ansible-vault rekey ansible/group_vars/dev/vault.yml
 
 ```yaml
 # ключи без значений (контракт секретов для env=dev)
-k8s_namespace: dev
-app_name: account-service
+k8s_namespace: easychat-dev
+app_name: account-api
 
 secrets:
   DB_PASSWORD: ""
@@ -1236,7 +1238,7 @@ pipeline {
   options { timestamps(); disableConcurrentBuilds() }
 
   environment {
-    IMAGE_REPO = 'ghcr.io/darmoise/account-service'
+    IMAGE_REPO = 'ghcr.io/darmoise/account-api'
     INFRA_REPO = 'https://github.com/darmoise/infra.git'
   }
 
@@ -1331,7 +1333,7 @@ pipeline {
   }
 
   environment {
-    IMAGE_REPO = 'ghcr.io/darmoise/account-service'
+    IMAGE_REPO = 'ghcr.io/darmoise/account-api'
   }
 
   stages {
@@ -1412,7 +1414,7 @@ pipeline {
 ## Pipeline
 ### Через Jenkins UI
 #### Pipeline job
-1) **New Item** → выбрать **Pipeline** → задать имя (например, `services/account-service/dev`).
+1) **New Item** → выбрать **Pipeline** → задать имя (например, `services/account-api/dev`).
 2) В разделе **Pipeline**:
     - Definition: **Pipeline script from SCM**;
     - SCM: Git;
@@ -1423,7 +1425,7 @@ pipeline {
 3) **Save** → **Build Now**.
 
 #### Multibranch Pipeline
-1) **New Item** → **Multibranch Pipeline** → имя (например, `services/account-service/multibranch`).
+1) **New Item** → **Multibranch Pipeline** → имя (например, `services/account-api/multibranch`).
 2) **Branch Sources**:
     - выбрать источник (Git / GitHub / Bitbucket - зависит от плагинов);
     - Repository URL;
@@ -1468,14 +1470,14 @@ infra/
 **_Пример файла `jenkins/jobs/jobs.groovy` с Pipeline jobs и Multibranch:_**
 ```groovy
 def org = 'darmoise'
-def appRepo = "https://github.com/${org}/account-service.git"
+def appRepo = "https://github.com/${org}/account-api.git"
 def infraRepo = "https://github.com/${org}/infra.git"
 
 folder('services')
-folder('services/account-service')
+folder('services/account-api')
 
 // Dev: build + deploy
-pipelineJob('services/account-service/dev') {
+pipelineJob('services/account-api/dev') {
   definition {
     cpsScm {
       scm {
@@ -1492,7 +1494,7 @@ pipelineJob('services/account-service/dev') {
 }
 
 // Stage: promotion
-pipelineJob('services/account-service/stage') {
+pipelineJob('services/account-api/stage') {
   parameters {
     stringParam('IMAGE_TAG', '', 'Тег/версия образа для stage, например: 1.2.3-abcd1234')
   }
@@ -1511,12 +1513,12 @@ pipelineJob('services/account-service/stage') {
 }
 
 // Multibranch: build/test на ветки и PR
-multibranchPipelineJob('services/account-service/multibranch') {
+multibranchPipelineJob('services/account-api/multibranch') {
   branchSources {
     branchSource {
       source {
         git {
-          id('account-service-git')
+          id('account-api-git')
           remote(appRepo)
           credentialsId('github-ssh')
           includes('main feature/* bugfix/*')
