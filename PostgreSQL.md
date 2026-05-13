@@ -664,14 +664,36 @@ ANALYZE orders;
 
 Это особенно полезно, если planner оценивает колонки как независимые, а в реальности они сильно связаны.
 
-## 4.5. Как читать EXPLAIN (ANALYZE, BUFFERS)
-`EXPLAIN` показывает план.
-`EXPLAIN ANALYZE` исполняет запрос и показывает фактические метрики.
+## 4.5. Что делают EXPLAIN, EXPLAIN ANALYZE и EXPLAIN (ANALYZE, BUFFERS)
+- `EXPLAIN` показывает план, который PostgreSQL собирается использовать, но не выполняет запрос.
+- `EXPLAIN ANALYZE` выполняет запрос и показывает фактические метрики (реальное время выполнения, фактическое количество строк и количество повторов узлов плана).
+- `EXPLAIN (ANALYZE, BUFFERS)` выполняет запрос, показывает фактические метрики и дополнительно показывает работу с буферами.
+   По `BUFFERS` можно понять, сколько страниц PostgreSQL взял из памяти, сколько страниц пришлось запросить у операционной системы, были ли измененные страницы и использовались ли временные файлы.
 
-При `UPDATE` и `DELETE` безопасно использовать схему:
-1. `BEGIN`;
-2. `EXPLAIN ANALYZE ...`;
-3. `ROLLBACK`.
+**_Пример:_**
+```sql
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT id, status, total_amount
+FROM orders
+WHERE status = 'CANCELLED';
+```
+
+Для `UPDATE` и `DELETE` безопасно использовать транзакцию, например:
+```sql
+-- выполнить `EXPLAIN (ANALYZE, BUFFERS)`;
+-- выполнить `ROLLBACK`.
+
+BEGIN;
+
+EXPLAIN (ANALYZE, BUFFERS)
+UPDATE orders
+SET status = 'PAID'
+WHERE id = 1;
+
+ROLLBACK;
+```
+
+Если `BEGIN` не был выполнен, а клиент работает в режиме autocommit, изменяющий запрос может быть зафиксирован до `ROLLBACK`.
 
 ## 4.6. На что смотреть в первую очередь
 1. `cost`: оценочная стоимость;
@@ -679,12 +701,15 @@ ANALYZE orders;
 3. `actual rows`: фактическое число строк;
 4. `actual time`: реальное время;
 5. `loops`: число повторных выполнений узла;
-6. `Buffers`: работа с памятью и диском;
+6. `Buffers`: работа со страницами данных;
 7. `Heap Fetches`: обращения к `heap` при `Index Only Scan`;
 8. `Planning Time` и `Execution Time`.
 
 ## 4.7. Startup cost и total cost
 `cost` обычно выглядит как `startup_cost..total_cost`.
+
+Важно помнить, что `Cost` не измеряется в миллисекундах (это внутренняя оценка planner, которая нужна для сравнения альтернативных планов).
+
 
 Смысл:
 1. `startup cost`: цена получения первых строк;
@@ -697,119 +722,527 @@ ANALYZE orders;
 4. `Hash Join`;
 5. `Merge Join`.
 
-## 4.8. Rows, actual rows, loops
+## 4.8. Rows, actual rows и loops
 ### Rows vs actual rows
+`rows` показывает, сколько строк planner ожидал получить на данном узле плана.
+
+`actual rows` показывает, сколько строк узел реально вернул во время выполнения.
+
 Если `rows` и `actual rows` сильно расходятся, нужно подозревать:
 1. устаревшую статистику;
 2. зависимость между колонками;
-3. перекошенное распределение данных.
+3. перекошенное распределение данных;
+4. слишком грубую оценку селективности условия.
 
 ### Loops
-`Loops` особенно важен в `Nested Loop`.
-Даже дешевый внутренний узел может стать дорогим, если повторяется очень много раз.
+`Loops` показывает, сколько раз узел плана был выполнен.
 
-## 4.9. Index Cond, Filter, Recheck Cond
-Это high ROI часть для интервью.
+`Loops` особенно важен в `Nested Loop`. Даже дешевый внутренний узел может стать дорогим, если повторяется очень много раз.
 
+Если у узла указано `actual rows=100 loops=50`, значит этот узел возвращал примерно 100 строк за один запуск и был выполнен 50 раз.
+
+## 4.9. Index Cond, Filter, Recheck Cond и Rows Removed by Filter
 ### Index Cond
-Показывает, какая часть предиката реально использовалась индексом для поиска.
+`Index Cond` показывает, какая часть условия реально использовалась индексом для поиска.
+
+Пример:
+```text
+Index Cond: (customer_id = 42)
+```
+
+Это хороший признак: PostgreSQL использует индекс для ограничения набора строк.
 
 ### Filter
-Показывает, что было отфильтровано уже после получения кандидатов.
+`Filter` показывает условие, которое проверяется уже после получения строк.
 
 Следствие:
 1. индекс может использоваться только частично;
-2. сам факт использования индекса еще не означает хороший план.
+2. сам факт использования индекса еще не означает хороший план;
+3. чем больше строк отбрасывается через `Filter`, тем больше лишней работы мог выполнить запрос.
 
 ### Recheck Cond
-Часто встречается у lossy-стратегий, например у `BRIN` и некоторых bitmap-путей.
-Смысл состоит в том, что предварительный отбор был грубым, а окончательная проверка выполняется позже.
+`Recheck Cond` часто встречается у bitmap-планов, `BRIN` и lossy-стратегий. Смысл состоит в том, что предварительный отбор был грубым, а окончательная проверка выполняется позже.
 
 ### Rows Removed by Filter
-Очень полезный сигнал.
-Он показывает, сколько строк пришлось получить и затем отбросить.
+`Rows Removed by Filter` показывает, сколько строк пришлось получить и затем отбросить.
 
-## 4.10. Buffers
-`Buffers` помогает понять, где происходят реальные чтения:
-1. `shared hit`: страница уже была в памяти;
-2. `shared read`: страницу пришлось читать с диска.
+Большое значение не всегда означает ошибку, но это сигнал проверить селективность условия и наличие подходящего индекса.
+
+## 4.10. Как читать Buffers
+`Buffers` показывает, с какими страницами данных работал запрос. Одна страница PostgreSQL обычно имеет размер 8 KB.
+
+Основные значения:
+
+| Значение | Что означает | Как интерпретировать |
+|---|---|---|
+| `shared hit` | Страница уже была в `shared buffers`. | PostgreSQL взял страницу из своей памяти. Это дешевле, чем чтение извне. |
+| `shared read` | Страницы не было в `shared buffers`, и PostgreSQL запросил ее у операционной системы. | Это дороже, чем `hit`. Физического чтения с диска могло не быть, если страница была в page cache операционной системы. |
+| `shared dirtied` | Запрос изменил страницу в памяти, и она стала dirty page, то есть измененной страницей. | Часто встречается у `INSERT`, `UPDATE` и `DELETE`, но может появиться и у `SELECT` из-за служебных изменений страницы, например hint bits или page pruning. |
+| `shared written` | PostgreSQL записал dirty page из buffers. | Показывает фактическую запись измененной страницы во время выполнения запроса. |
+| `temp read` | Запрос читал временные блоки. | Часто связано с сортировкой, hash join или aggregate, которые не поместились в память. |
+| `temp written` | Запрос записывал временные блоки. | Важный сигнал, что операция ушла во временные файлы. Нужно смотреть `work_mem`, сортировки и hash-операции. |
+| `local hit/read/dirtied/written` | Работа с local buffers текущей сессии. | Обычно связано с временными таблицами. |
+
+`shared` относится к обычным таблицам и индексам, которые используют общий buffer cache PostgreSQL.
+
+`temp` относится к временным файлам. Они появляются, когда операция не помещается в память, например большая сортировка или hash aggregate.
+
+`local` относится к local buffers текущей сессии. Обычно это временные таблицы.
+
+Пример для читающего запроса:
+```text
+Buffers: shared hit=21 read=2
+```
+
+Интерпретация:
+1. 21 страницу PostgreSQL нашел в `shared buffers`;
+2. 2 страницы не было в `shared buffers`, поэтому PostgreSQL запросил их у операционной системы.
+
+Пример для изменяющего запроса:
+```text
+Buffers: shared hit=19 read=18 dirtied=8
+```
+
+Интерпретация:
+1. 19 страниц уже были в `shared buffers`;
+2. 18 страниц пришлось загрузить в `shared buffers`;
+3. 8 страниц были изменены запросом и стали dirty pages, но не обязательно это изменение бизнес-данных, это может быть изменение служебных данных PostgreSQL.
+
+`Dirtied` не означает, что страницы уже физически записаны на диск. Это означает, что они изменены в памяти и должны быть записаны позднее.
 
 Практический вывод:
-1. большой `shared read` часто указывает на `IO`-проблему;
-2. высокий `shared hit` при плохом времени заставляет смотреть на объем работы, `loops`, сортировки, соединения.
+1. большой `shared read` часто указывает на дорогой доступ к данным;
+2. высокий `shared hit` при плохом времени заставляет смотреть на объем работы, `loops`, сортировки и соединения;
+3. `temp written` показывает, что операция могла не поместиться в память;
+4. `dirtied` ожидаем у изменяющих запросов.
 
 ## 4.11. Heap Fetches
 `Heap Fetches` особенно важен для `Index Only Scan`.
 
+`Index Only Scan` может вернуть данные из индекса, но PostgreSQL все равно должен убедиться, что строки видимы текущей транзакции. Для этого он использует visibility map. Если visibility map не позволяет доверять странице, PostgreSQL идет в `heap`.
+
 Интерпретация:
-1. мало или ноль: индекс действительно хорошо покрывает чтение;
-2. много: PostgreSQL часто идет в `heap`, несмотря на наличие нужных колонок в индексе.
+1. `Heap Fetches: 0` означает, что чтение действительно обошлось без обращений к таблице;
+2. маленькое значение обычно является хорошим признаком;
+3. большое значение означает, что PostgreSQL часто идет в `heap`, несмотря на наличие нужных колонок в индексе.
+
+`VACUUM` помогает `Index Only Scan`, потому что обновляет visibility map.
 
 ## 4.12. Основные scan types
 1. `Seq Scan`: последовательное чтение таблицы;
-2. `Index Scan`: поиск `TID` в индексе с чтением `heap`;
-3. `Index Only Scan`: чтение данных из индекса при возможности доверять видимости;
+2. `Index Scan`: поиск `TID` (ссылок на строки) через индекс с чтением `heap`;
+3. `Index Only Scan`: чтение данных из индекса при возможности доверять visibility map;
 4. `Bitmap Index Scan`: сбор bitmap из индекса;
 5. `Bitmap Heap Scan`: чтение `heap` страниц по bitmap.
 
 ## 4.13. Основные join types
 1. `Nested Loop`: полезен при малом числе строк с внешней стороны;
-2. `Hash Join`: полезен для сравнительно крупных наборов;
+2. `Hash Join`: полезен для сравнительно крупных наборов и соединения по равенству;
 3. `Merge Join`: полезен, если стороны уже отсортированы или сортировка оправдана.
 
 ## 4.14. Сортировки
 При анализе сортировок полезно смотреть:
 1. есть ли отдельный `Sort`;
 2. можно ли было избежать его через индекс;
-3. не ушла ли сортировка на диск.
+3. сколько строк сортируется;
+4. не ушла ли сортировка на диск.
 
 Сигналы:
-1. `Sort Method`;
-2. объем памяти;
-3. внешний merge при нехватке памяти.
+1. `Sort Key` показывает ключ сортировки;
+2. `Sort Method` показывает способ сортировки;
+3. `Memory` показывает объем памяти;
+4. `external merge` обычно означает, что сортировка использовала временные файлы.
 
-## 4.15. Практический workflow для медленного запроса
-1. Найти проблемный SQL через `pg_stat_statements`, APM или slow query log.
-2. Снять `EXPLAIN (ANALYZE, BUFFERS)`.
-3. Сравнить `rows` и `actual rows`.
-4. Посмотреть `scan types`, `join types`, `Buffers`, `Heap Fetches`.
-5. Только после этого решать, нужен ли новый индекс, переписывание SQL, extended statistics или работа с `autovacuum`.
+## 4.15. Примеры чтения EXPLAIN (ANALYZE, BUFFERS)
+Числа могут отличаться на другой версии PostgreSQL, другой машине или после изменения статистики; при чтении важнее узлы плана и относительные сигналы: тип сканирования, фактические строки, `loops`, `Buffers`, сортировки и соединения.
 
-## 4.16. Пример: фильтрация, диапазон и сортировка
+### 4.15.1. Seq Scan при низкой селективности
+**_Запрос:_**
 ```sql
 EXPLAIN (ANALYZE, BUFFERS)
-SELECT id, status
+SELECT id, customer_id, status, created_at, total_amount
 FROM orders
-WHERE customer_id = 42
-  AND created_at >= now() - interval '7 days'
-ORDER BY created_at DESC;
+WHERE status = 'PAID';
 ```
 
-Если здесь виден `Seq Scan`, возможны причины:
-1. отсутствует индекс `(customer_id, created_at)`;
-2. выборка слишком широка;
-3. статистика устарела;
-4. стоимость чтения `heap` по множеству `TID` оказалась высокой.
+**_Пример вывода:_**
+```text
+Seq Scan on orders  (cost=0.00..7587.00 rows=209760 width=34) (actual time=0.037..213.184 rows=209341 loops=1)
+  Filter: (status = 'PAID'::text)
+  Rows Removed by Filter: 90659
+  Buffers: shared read=3837
+Planning:
+  Buffers: shared hit=23 read=2
+Planning Time: 0.336 ms
+Execution Time: 225.910 ms
+```
 
-## 4.17. Пример: покрывающий индекс
+**_Разбор:_**
+1. `Seq Scan on orders` означает, что PostgreSQL последовательно прочитал таблицу `orders`;
+2. `Filter` показывает условие, которое применялось к строкам таблицы;
+3. `rows=209760` представляет собой оценку planner;
+4. `actual rows=209341` показывает, что оценка близка к реальности;
+5. `Rows Removed by Filter=90659` показывает, сколько строк было прочитано, но не подошло под условие;
+6. `Buffers: shared read=3837` показывает, что PostgreSQL запросил много страниц не из `shared buffers`.
+
+**Практический вывод:** если `status = 'PAID'` выбирает большую часть таблицы, `Seq Scan` может быть нормальным выбором. Индекс по `status` может существовать, но не использоваться, потому что чтение большой доли таблицы через индекс часто дороже последовательного чтения.
+
+### 4.15.2. Index Scan для WHERE, ORDER BY и LIMIT
+**_Запрос:_**
 ```sql
 EXPLAIN (ANALYZE, BUFFERS)
-SELECT status, total_amount
+SELECT id, status, total_amount, created_at
+FROM orders
+WHERE status = 'CANCELLED'
+ORDER BY created_at DESC
+LIMIT 20;
+```
+
+**_Пример вывода:_**
+```text
+Limit  (cost=0.42..44.57 rows=20 width=28) (actual time=2.525..2.601 rows=20 loops=1)
+  Buffers: shared hit=21 read=2
+  ->  Index Scan using idx_orders_status_created_at on orders  (cost=0.42..12285.63 rows=5565 width=28) (actual time=2.521..2.592 rows=20 loops=1)
+        Index Cond: (status = 'CANCELLED'::text)
+        Buffers: shared hit=21 read=2
+Planning Time: 0.237 ms
+Execution Time: 2.657 ms
+```
+
+**_Разбор:_**
+1. `Limit` означает, что PostgreSQL должен вернуть только 20 строк;
+2. `Index Scan using idx_orders_status_created_at` показывает использование составного индекса;
+3. `Index Cond` показывает, что условие `status = 'CANCELLED'` применено через индекс;
+4. отдельного узла `Sort` нет, потому что индекс уже дает подходящий порядок по `created_at DESC` внутри статуса;
+5. `actual rows=20` показывает, что индексный проход остановился после получения нужного количества строк;
+6. `shared hit=21` означает, что 21 страница была найдена в `shared buffers`;
+7. `shared read=2` означает, что 2 страницы пришлось запросить у операционной системы.
+
+**Практический вывод:** составной индекс может одновременно помогать фильтрации, сортировке и `LIMIT`. Это один из самых частых production-сценариев для оптимизации read path.
+
+### 4.15.3. Index Only Scan и Heap Fetches
+**_Запрос:_**
+```sql
+-- Создание индекса
+CREATE INDEX idx_orders_customer_created_at_cover
+    ON orders (customer_id, created_at DESC)
+    INCLUDE (status, total_amount);
+
+VACUUM ANALYZE orders;
+
+-- Запрос
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT status, total_amount, created_at
 FROM orders
 WHERE customer_id = 42
 ORDER BY created_at DESC
 LIMIT 20;
-
--- Индекс
-CREATE INDEX idx_orders_customer_created_at_inc
-    ON orders (customer_id, created_at DESC)
-    INCLUDE (status, total_amount);
 ```
 
-Полезно смотреть:
-1. выбрал ли planner `Index Only Scan`;
-2. сколько `Heap Fetches`;
-3. нет ли отдельной сортировки.
+**_Пример вывода:_**
+```text
+Limit  (cost=0.42..3.01 rows=20 width=24) (actual time=0.038..0.048 rows=20 loops=1)
+  Buffers: shared hit=4
+  ->  Index Only Scan using idx_orders_customer_created_at_cover on orders  (cost=0.42..14.63 rows=110 width=24) (actual time=0.037..0.045 rows=20 loops=1)
+        Index Cond: (customer_id = 42)
+        Heap Fetches: 0
+        Buffers: shared hit=4
+Planning:
+  Buffers: shared hit=18
+Planning Time: 0.258 ms
+Execution Time: 0.076 ms
+```
+
+**_Разбор:_**
+1. `Index Only Scan` означает, что PostgreSQL смог взять нужные данные из индекса;
+2. `INCLUDE (status, total_amount)` делает индекс покрывающим для этого запроса;
+3. `Index Cond: (customer_id = 42)` показывает, что поиск идет по первой колонке индекса;
+4. отдельного `Sort` нет, потому что индекс упорядочен по `created_at DESC` внутри `customer_id`;
+5. `Heap Fetches: 0` означает, что PostgreSQL не ходил в таблицу за проверкой строк;
+6. `Buffers: shared hit=4` показывает, что запрос прочитал очень мало страниц и все они были в `shared buffers`.
+
+**Практический вывод:** `Index Only Scan` особенно полезен для частых read path, где запросу хватает колонок из индекса. Если `Heap Fetches` большое, нужно помнить про visibility map и работу `VACUUM`.
+
+### 4.15.4. Bitmap Index Scan и Bitmap Heap Scan
+**_Запрос:_**
+```sql
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT count(*)
+FROM orders
+WHERE status = 'CANCELLED';
+```
+
+**_Пример вывода:_**
+```text
+Aggregate  (cost=3997.50..3997.51 rows=1 width=8) (actual time=18.046..18.048 rows=1 loops=1)
+  Buffers: shared hit=11 read=533
+  ->  Bitmap Heap Scan on orders  (cost=65.55..3983.59 rows=5565 width=0) (actual time=1.257..17.486 rows=5934 loops=1)
+        Recheck Cond: (status = 'CANCELLED'::text)
+        Heap Blocks: exact=533
+        Buffers: shared hit=11 read=533
+        ->  Bitmap Index Scan on idx_orders_status  (cost=0.00..64.16 rows=5565 width=0) (actual time=1.083..1.084 rows=5934 loops=1)
+              Index Cond: (status = 'CANCELLED'::text)
+              Buffers: shared hit=11
+Planning:
+  Buffers: shared hit=15
+Planning Time: 0.215 ms
+Execution Time: 18.096 ms
+```
+
+**_Разбор:_**
+1. `Bitmap Index Scan` сначала находит подходящие ссылки на строки через индекс `idx_orders_status`;
+2. `Bitmap Heap Scan` затем читает страницы таблицы по собранной bitmap;
+3. `Recheck Cond` означает повторную проверку условия при чтении строк из таблицы;
+4. `Heap Blocks: exact=533` показывает, сколько страниц таблицы было прочитано точно по bitmap;
+5. `Aggregate` считает итоговый `count(*)`;
+6. `shared read=533` показывает, что основная работа была связана с чтением страниц таблицы.
+
+**Практический вывод:** bitmap-план часто появляется, когда строк подходит больше, чем для точечного `Index Scan`, но меньше, чем для выгодного `Seq Scan`. PostgreSQL сначала собирает кандидатов через индекс, затем читает таблицу более пачечно.
+
+### 4.15.5. Агрегация, Hash Join и параллельное выполнение
+Запрос:
+```sql
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT c.region, count(*) AS orders_count, sum(o.total_amount) AS total_amount
+FROM orders o
+JOIN customers c ON c.id = o.customer_id
+WHERE o.created_at >= now() - interval '180 days'
+GROUP BY c.region
+ORDER BY orders_count DESC;
+```
+
+**_Пример вывода:_**
+```text
+Sort  (cost=7717.64..7717.65 rows=5 width=44) (actual time=249.034..249.145 rows=5 loops=1)
+  Sort Key: (count(*)) DESC
+  Sort Method: quicksort  Memory: 25kB
+  Buffers: shared hit=3556 read=93
+  ->  Finalize GroupAggregate  (cost=7716.25..7717.58 rows=5 width=44) (actual time=249.011..249.119 rows=5 loops=1)
+        Group Key: c.region
+        Buffers: shared hit=3556 read=93
+        ->  Gather Merge  (cost=7716.25..7717.42 rows=10 width=44) (actual time=248.992..249.094 rows=15 loops=1)
+              Workers Planned: 2
+              Workers Launched: 2
+              Buffers: shared hit=3556 read=93
+              ->  Sort  (cost=6716.23..6716.24 rows=5 width=44) (actual time=227.124..227.128 rows=5 loops=3)
+                    Sort Key: c.region
+                    Sort Method: quicksort  Memory: 25kB
+                    Buffers: shared hit=3556 read=93
+                    Worker 0:  Sort Method: quicksort  Memory: 25kB
+                    Worker 1:  Sort Method: quicksort  Memory: 25kB
+                    ->  Partial HashAggregate  (cost=6716.11..6716.17 rows=5 width=44) (actual time=227.076..227.081 rows=5 loops=3)
+                          Group Key: c.region
+                          Batches: 1  Memory Usage: 24kB
+                          Buffers: shared hit=3540 read=93
+                          Worker 0:  Batches: 1  Memory Usage: 24kB
+                          Worker 1:  Batches: 1  Memory Usage: 24kB
+                          ->  Hash Join  (cost=319.00..6327.98 rows=51750 width=10) (actual time=12.361..179.267 rows=41304 loops=3)
+                                Hash Cond: (o.customer_id = c.id)
+                                Buffers: shared hit=3540 read=93
+                                ->  Parallel Seq Scan on orders o  (cost=0.00..5873.08 rows=51750 width=14) (actual time=0.019..123.385 rows=41304 loops=3)
+                                      Filter: (created_at >= (now() - '180 days'::interval))
+                                      Rows Removed by Filter: 75363
+                                      Buffers: shared hit=3321
+                                ->  Hash  (cost=194.00..194.00 rows=10000 width=12) (actual time=12.193..12.194 rows=10000 loops=3)
+                                      Buckets: 16384  Batches: 1  Memory Usage: 597kB
+                                      Buffers: shared hit=189 read=93
+                                      ->  Seq Scan on customers c  (cost=0.00..194.00 rows=10000 width=12) (actual time=0.031..5.605 rows=10000 loops=3)
+                                            Buffers: shared hit=189 read=93
+Planning:
+  Buffers: shared hit=46 read=4
+Planning Time: 4.143 ms
+Execution Time: 249.453 ms
+```
+
+**_Разбор снизу вверх:)**
+1. `Parallel Seq Scan on orders` читает `orders` за последние 180 дней параллельно;
+2. `Rows Removed by Filter` показывает, что значительная часть строк была прочитана и отброшена;
+3. `Seq Scan on customers` читает небольшую таблицу клиентов полностью;
+4. `Hash` строит hash table по `customers`;
+5. `Hash Join` соединяет `orders` и `customers` по `customer_id = id`;
+6. `Partial HashAggregate` считает частичные агрегаты по `region` в каждом worker;
+7. `Gather Merge` собирает результаты worker;
+8. `Finalize GroupAggregate` объединяет частичные агрегаты в итоговые строки;
+9. верхний `Sort` сортирует всего 5 итоговых строк по `count(*) DESC`.
+
+**_Важные наблюдения:_**
+1. `Workers Planned: 2` и `Workers Launched: 2` показывают, что параллельность реально использовалась;
+2. `Hash Join` выглядит естественно, потому что строк из `orders` много, а `customers` сравнительно небольшая таблица;
+3. `Sort Method: quicksort Memory: 25kB` показывает маленькую сортировку в памяти;
+4. `Batches: 1` у hash-операций означает, что hash table поместилась в память;
+5. основная стоимость находится в чтении и фильтрации `orders`, а не в финальной сортировке.
+
+**Практический вывод:** сложный план нужно читать снизу вверх. В этом примере финальный `Sort` не является проблемой, потому что сортируется 5 строк. Основное внимание нужно уделить чтению `orders`, селективности фильтра по `created_at` и объему данных, который приходит в `Hash Join`.
+
+## 4.16. Практический workflow для медленного запроса
+Практический порядок анализа:
+1. найти проблемный SQL через `pg_stat_statements`, APM или slow query log;
+2. снять `EXPLAIN (ANALYZE, BUFFERS)` на данных, похожих на production;
+3. найти узлы, где тратится основное время;
+4. сравнить `rows` и `actual rows`;
+5. посмотреть `scan types`, `join types`, `Buffers`, `Heap Fetches`, `Sort Method` и `loops`;
+6. проверить, не вызвана ли проблема устаревшей статистикой;
+7. только после этого решать, нужен ли новый индекс, переписывание SQL, extended statistics или работа с `autovacuum`.
+
+Важно не начинать с создания индекса. Сначала нужно понять, почему planner выбрал текущий план и какая часть запроса действительно дорогая.
+
+## 4.17. Поиск проблемного SQL через pg_stat_statements
+`pg_stat_statements` представляет собой расширение PostgreSQL, которое собирает статистику по выполненным SQL-запросам.
+
+Оно помогает найти запросы, которые:
+1. дают большую суммарную нагрузку;
+2. медленно выполняются сами по себе;
+3. слишком часто вызываются;
+4. много читают данных;
+5. используют временные файлы.
+
+`pg_stat_statements` не заменяет `EXPLAIN (ANALYZE, BUFFERS)`. Оно отвечает на вопрос, какой SQL стоит анализировать. Причину медленного выполнения нужно искать через план выполнения.
+
+
+**_Базовый запрос для поиска суммарно дорогих SQL:_**
+```sql
+SELECT
+    calls,
+    total_exec_time,
+    mean_exec_time,
+    max_exec_time,
+    rows,
+    shared_blks_hit,
+    shared_blks_read,
+    temp_blks_read,
+    temp_blks_written,
+    query
+FROM pg_stat_statements
+ORDER BY total_exec_time DESC
+LIMIT 20;
+```
+
+**Практический порядок:**
+1. найти запрос с большим влиянием на систему;
+2. взять SQL и реальные параметры;
+3. выполнить `EXPLAIN (ANALYZE, BUFFERS)`;
+4. сравнить план до и после оптимизации.
+
+Если в статистике виден запрос, который начинается с `EXPLAIN (ANALYZE, BUFFERS)`, это означает, что анализировалась сама команда `EXPLAIN`. В production обычно ищут обычные `SELECT`, `INSERT`, `UPDATE` и `DELETE`, а `EXPLAIN` запускают отдельно при расследовании.
+
+## 4.18. Основные колонки pg_stat_statements
+| Колонка | Что означает | Как использовать |
+|---|---|---|
+| `calls` | Количество выполнений запроса. | Большое значение показывает частый запрос. Даже быстрый запрос может быть проблемой при очень большом числе вызовов. |
+| `total_exec_time` | Суммарное время выполнения всех запусков в миллисекундах. | Главная колонка для поиска запросов, которые сильнее всего нагружают БД суммарно. |
+| `mean_exec_time` | Среднее время одного выполнения в миллисекундах. | Помогает найти запросы, которые медленные сами по себе. |
+| `max_exec_time` | Самое долгое выполнение в миллисекундах. | Полезно для поиска редких выбросов. Если `max` сильно больше `mean`, нужно проверять разные параметры, locks, дисковые чтения и конкуренцию. |
+| `rows` | Суммарное количество строк, которое запрос вернул или затронул. | Большое значение может указывать на широкий запрос или массовую операцию. |
+| `shared_blks_hit` | Количество страниц, найденных в `shared buffers`. | Показывает чтение из памяти PostgreSQL. Большое значение означает большой объем работы, даже если данные были в памяти. |
+| `shared_blks_read` | Количество страниц, которых не было в `shared buffers`. | Сигнал дорогого чтения данных. Страница могла прийти из page cache операционной системы, но для PostgreSQL это все равно не `hit`. |
+| `temp_blks_read` | Количество временных блоков, прочитанных из временных файлов. | Указывает на операции, которые использовали временные файлы. |
+| `temp_blks_written` | Количество временных блоков, записанных во временные файлы. | Часто связано с сортировкой, hash join или aggregate, которые не поместились в `work_mem`. |
+| `query` | Нормализованный текст запроса. | Литералы обычно заменяются на `$1`, `$2` и другие параметры. Это группирует похожие запросы вместе. |
+
+Практическая интерпретация:
+1. большой `total_exec_time` показывает суммарно дорогой SQL;
+2. большой `mean_exec_time` показывает медленное отдельное выполнение;
+3. большой `calls` показывает частый SQL;
+4. большой `shared_blks_read` показывает активное чтение страниц не из `shared buffers`;
+5. большой `temp_blks_written` показывает возможные проблемы с сортировками, hash join, aggregate или `work_mem`.
+
+## 4.19. Пример анализа pg_stat_statements
+Пример результата:
+
+| calls | total_exec_time | mean_exec_time | max_exec_time | rows | shared_blks_hit | shared_blks_read | temp_blks_read | temp_blks_written | query |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| 1 | 228.936851 | 228.936851 | 228.936851 | 0 | 114 | 3847 | 0 | 0 | `EXPLAIN (ANALYZE, BUFFERS) SELECT id, customer_id, status, created_at, total_amount FROM orders WHERE status = $1` |
+| 1 | 219.700137 | 219.700137 | 219.700137 | 209341 | 0 | 3837 | 0 | 0 | `EXPLAIN (ANALYZE, BUFFERS) SELECT id, customer_id, status, created_at, total_amount FROM orders WHERE status = $1` |
+
+Разбор:
+1. `calls=1` означает, что каждая строка была выполнена один раз;
+2. `total_exec_time` и `mean_exec_time` совпадают, потому что запуск был один;
+3. время около 220 ms делает запрос кандидатом на анализ, если это частая операция или часть чувствительного endpoint;
+4. `shared_blks_read` около 3800 показывает большое чтение страниц не из `shared buffers`;
+5. `temp_blks_read=0` и `temp_blks_written=0` показывают, что временные файлы не использовались;
+6. в `query` видно `EXPLAIN (ANALYZE, BUFFERS)`, значит в статистику попала команда анализа, а не обычный production-запрос.
+
+Следующий шаг состоит в том, чтобы взять сам SQL без `EXPLAIN` и посмотреть план:
+```sql
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT id, customer_id, status, created_at, total_amount
+FROM orders
+WHERE status = 'PAID';
+```
+
+Если план показывает `Seq Scan`, это нужно оценивать вместе с селективностью. Для частого значения `PAID` последовательное чтение может быть нормальным выбором.
+
+## 4.20. Признаки плохого плана
+Плохой план обычно видно не по одному признаку, а по сочетанию нескольких сигналов.
+
+Полезно проверять:
+1. `rows` сильно отличается от `actual rows`;
+2. узел с маленькой оценкой выполняется много раз через `loops`;
+3. `Nested Loop` соединяет слишком большие наборы строк;
+4. `Rows Removed by Filter` показывает, что PostgreSQL читает много лишних строк;
+5. отдельный `Sort` работает по большому набору строк;
+6. сортировка, `Hash Join` или `HashAggregate` использует временные файлы;
+7. `Buffers: shared read` показывает много чтений страниц, которых не было в `shared buffers`;
+8. `Index Only Scan` имеет много `Heap Fetches`;
+9. индекс используется, но большая часть условия остается в `Filter`, а не в `Index Cond`;
+10. запрос читает большую часть таблицы через индекс, хотя последовательное чтение могло быть дешевле.
+
+`Seq Scan` сам по себе не является признаком плохого плана. Для большой доли таблицы он часто является нормальным выбором.
+
+## 4.21. Типовые способы оптимизации
+Типовые способы оптимизации зависят от того, какая часть плана дорогая.
+
+Если проблема в доступе к данным:
+1. создать индекс под реальный `WHERE`;
+2. использовать составной индекс под фильтрацию и сортировку;
+3. использовать partial index для частого условия по небольшой части таблицы;
+4. использовать functional index, если в условии есть выражение или функция;
+5. добавить `INCLUDE`, если нужен покрывающий индекс для частого read path.
+
+Если проблема в сортировке:
+1. проверить, можно ли убрать отдельный `Sort` через индекс с правильным порядком колонок;
+2. проверить, насколько большой набор сортируется до `LIMIT`;
+3. проверить `Sort Method` и факт выхода сортировки во временные файлы.
+
+Если проблема в соединении таблиц:
+1. проверить, сколько строк приходит на каждую сторону `JOIN`;
+2. проверить, не стал ли `Nested Loop` дорогим из-за большого `loops`;
+3. проверить индексы на колонках соединения;
+4. проверить, не ошибся ли planner в оценке кардинальности.
+
+Если проблема в оценках planner:
+1. выполнить `ANALYZE`;
+2. проверить распределение значений;
+3. увеличить statistics target для важной колонки;
+4. создать extended statistics для зависимых колонок.
+
+## 4.22. Почему нельзя делать вывод по одному EXPLAIN
+`EXPLAIN` без `ANALYZE` показывает только оценку planner. Он полезен для предварительного анализа, но не показывает фактическое время, фактическое количество строк и реальные обращения к страницам.
+
+Ограничения одного `EXPLAIN`:
+1. план может выглядеть разумно, но фактические строки будут сильно отличаться от оценки;
+2. не видно реального времени выполнения узлов;
+3. не видно `Buffers`;
+4. не видно, сколько раз реально выполнился узел;
+5. не видно, ушла ли сортировка во временные файлы;
+6. невозможно оценить влияние `shared buffers`, page cache операционной системы и диска.
+
+Для медленных запросов базовой командой является:
+```sql
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT ...;
+```
+
+Для изменяющих запросов нужно использовать транзакцию и `ROLLBACK`, если запрос анализируется в безопасном окружении:
+```sql
+BEGIN;
+
+EXPLAIN (ANALYZE, BUFFERS)
+DELETE FROM orders
+WHERE created_at < now() - interval '3 years';
+
+ROLLBACK;
+```
 
 # 5. Транзакции и блокировки
 
