@@ -57,7 +57,7 @@ jcmd <pid> GC.class_histogram > hist-3.txt
 Если одни и те же классы постоянно растут, это хороший кандидат для дальнейшего анализа.
 
 **_Примеры диагностических команд_**
-- команда `jps -l` показывает запущенные Java-процессы и их PID:
+- **команда `jps -l`** показывает запущенные Java-процессы и их PID:
   ```bash
   jps -l
   # Вывод
@@ -89,7 +89,7 @@ jcmd <pid> GC.class_histogram > hist-3.txt
   6. `GCT` показывает суммарное время GC.
   
   Если `O` после сборок продолжает расти и не возвращается к стабильному уровню, это признак роста live set или утечки; если `FGC` растет, а память почти не освобождается, нужно снимать heap dump.
-- команда `GC.heap_info` показывает сводку по heap текущего процесса:
+- **команда `GC.heap_info`** показывает сводку по heap текущего процесса:
   ```bash
   jcmd <pid> GC.heap_info
   
@@ -109,8 +109,7 @@ jcmd <pid> GC.class_histogram > hist-3.txt
   
   Важно запомнить, что `GC.heap_info` дает быстрый снимок состояния памяти, но не показывает, какие объекты удерживают heap.
 
-
-- Команда `GC.class_histogram` показывает, какие классы занимают память в heap в момент выполнения команды.
+- **команда `GC.class_histogram`** показывает, какие классы занимают память в heap в момент выполнения команды.
    ```bash
    jcmd <pid> GC.class_histogram
    
@@ -137,7 +136,7 @@ jcmd <pid> GC.class_histogram > hist-3.txt
    ```text
       1:          10360       32956056  [B
    ```
-   
+
    `[B` означает `byte[]`. Такая строка часто оказывается наверху, потому что строки, буферы, payload-объекты и сериализованные данные внутри используют массивы байт.
    
    **_Пример вывода для static collection leak:_**
@@ -161,7 +160,7 @@ jcmd <pid> GC.class_histogram > hist-3.txt
    ```
    
    `GC.class_histogram` подходит для быстрого ответа на вопрос, какие объекты сейчас занимают heap. Для ответа на вопрос, кто удерживает эти объекты, нужно смотреть heap dump, dominator tree и path to GC roots.
-- Команда `Thread.print` показывает thread dump работающего процесса.
+- **команда `Thread.print`** показывает thread dump работающего процесса.
    ```bash
    jcmd <pid> Thread.print
    ```
@@ -183,7 +182,7 @@ jcmd <pid> GC.class_histogram > hist-3.txt
    4. если heap dump показывает удержание памяти через этот поток, нужно проверить `ThreadLocalMap` и локальные переменные потока.
    
    Thread dump не показывает retained heap. Он помогает связать память с живыми потоками, зависшими задачами, thread pool и `ThreadLocal`.
-- Команда `GC.heap_dump` снимает heap dump с работающего процесса.
+- **команда `GC.heap_dump`** снимает heap dump с работающего процесса.
    ```bash
    jcmd <pid> GC.heap_dump /tmp/app.hprof
    ```
@@ -195,7 +194,7 @@ jcmd <pid> GC.class_histogram > hist-3.txt
    ```
    
    После этого файл можно открыть в VisualVM или Eclipse MAT. Для production важно помнить, что снятие dump может остановить приложение на время и создать большой файл.
-- `jmap` можно использовать как альтернативу для снятия heap dump.
+- **команду `jmap`** можно использовать как альтернативу для снятия heap dump.
     ```bash
     jmap -dump:format=b,file=/tmp/app.hprof <pid>
     ```
@@ -207,7 +206,7 @@ jcmd <pid> GC.class_histogram > hist-3.txt
     ```
 
     Для новых JDK обычно удобнее начинать с `jcmd`, но `jmap` тоже часто встречается в инструкциях и старых runbook.
-- Команда `VM.native_memory` нужна, когда проблема может быть не в Java heap, а в native memory. Например, direct buffers, Metaspace, thread stacks или native allocations.
+- **команда `VM.native_memory`** нужна, когда проблема может быть не в Java heap, а в native memory. Например, direct buffers, Metaspace, thread stacks или native allocations.
    Запуск приложения должен быть с включенным Native Memory Tracking:
    ```bash
    java \
@@ -276,79 +275,82 @@ VisualVM удобен для первичной диагностики JVM-пр�
 1. подключиться к работающему Java-процессу;
 2. открыть уже снятый heap dump в формате `.hprof`.
 
-- Если приложение еще работает, VisualVM позволяет наблюдать heap, metaspace, потоки и GC в реальном времени. Если приложение уже упало с `OutOfMemoryError`, можно открыть heap dump и посмотреть, какие объекты занимали память в момент падения.
-  **_Типовой порядок работы:_**
-  1. открыть VisualVM;
-  2. выбрать Java-процесс в списке `Applications -> Local`;
-  3. открыть вкладку `Monitor`;
-  4. посмотреть графики `Heap` и `Metaspace`;
-  5. проверить, уменьшается ли heap после GC;
-  6. открыть вкладку `Threads`, если нужно посмотреть живые потоки;
-  7. нажать `Heap Dump`, если нужно снять dump из UI;
-  8. открыть созданный dump внутри VisualVM.
+### Анализ работающего приложения
+Если приложение еще работает, VisualVM позволяет наблюдать heap, metaspace, потоки и GC в реальном времени. Если приложение уже упало с `OutOfMemoryError`, можно открыть heap dump и посмотреть, какие объекты занимали память в момент падения.
+**_Типовой порядок работы:_**
+1. открыть VisualVM;
+2. выбрать Java-процесс в списке `Applications -> Local`;
+3. открыть вкладку `Monitor`;
+4. посмотреть графики `Heap` и `Metaspace`;
+5. проверить, уменьшается ли heap после GC;
+6. открыть вкладку `Threads`, если нужно посмотреть живые потоки;
+7. нажать `Heap Dump`, если нужно снять dump из UI;
+8. открыть созданный dump внутри VisualVM.
 
-  В режиме работающего процесса **VisualVM помогает быстро понять:**
-  1. растет ли heap во времени;
-  2. освобождается ли память после GC;
-  3. растет ли Metaspace;
-  4. какие потоки живут в приложении;
-  5. нужно ли снимать heap dump для дальнейшего анализа.
-- Если открыт `.hprof` файл, VisualVM работает как просмотрщик heap dump. В этом режиме вкладки `Monitor` нет, потому что процесс уже не выполняется.
-  В heap dump стоит начинать с вкладки `Summary`, на ней можно увидеть:
-  1. общий размер heap dump;
-  2. количество классов;
-  3. количество объектов;
-  4. количество GC Roots;
-  5. поток, в котором возник `OutOfMemoryError`;
-  6. классы с большим количеством instances;
-  7. классы с большим суммарным размером instances;
-  8. dominators по retained size.
+В режиме работающего процесса **VisualVM помогает быстро понять:**
+1. растет ли heap во времени;
+2. освобождается ли память после GC;
+3. растет ли Metaspace;
+4. какие потоки живут в приложении;
+5. нужно ли снимать heap dump для дальнейшего анализа.
 
-  **_Пример summary-страницы:_**
-  ```text
-  Heap size: 66,312,720 B
-  Classes: 1,892
-  Instances: 84,521
-  GC Roots: 1,153
-  
-  OutOfMemoryError Thread:
-  "main" prio=5 tid=3 RUNNABLE
-  
-  Classes by Number of Instances:
-  byte[]             10,360
-  java.lang.String   10,211
-  HashMap$Node        1,338
-  
-  Classes by Size of Instances:
-  byte[]             32,956,056 B
-  int[]              32,550,240 B
-  java.lang.String      245,064 B
-  
-  Dominators by Retained Size:
-  java.util.concurrent.ConcurrentHashMap  49,318,768 B  97.0%
-  java.lang.Thread pool-1-thread-2         12,480,512 B  24.1%
-  java.util.ArrayList                       8,192,144 B  15.8%
-  ```
-  
-  **_Как читать:_**
-  1. `Heap size` показывает размер heap dump;
-  2. `Classes` показывает количество классов в dump;
-  3. `Instances` показывает количество объектов;
-  4. `OutOfMemoryError Thread` показывает поток, в котором был создан dump при падении;
-  5. `Classes by Number of Instances` помогает понять, каких объектов больше всего;
-  6. `Classes by Size of Instances` помогает понять, какие классы занимают больше всего shallow heap;
-  7. `Dominators by Retained Size` показывает объекты, которые удерживают значительную часть heap.
-  
-  На summary-странице полезно нажать:
-  ```text
-  Dominators by Retained Size -> view all
-  ```
-  
-  После этого нужно отсортировать объекты по retained size и открыть самый крупный подозрительный объект. Часто это `ConcurrentHashMap`, `ArrayList`, `Thread`, cache-класс приложения или singleton.
-  
-  **Пример интерпретации:** если VisualVM показывает, что `ConcurrentHashMap` удерживает почти весь heap, нужно проверить, не является ли это static cache без лимита. Если крупный dominator это `Thread`, стоит проверить `ThreadLocal`, локальные переменные активного метода и задачи внутри thread pool. Если крупный dominator это `ArrayList`, нужно понять, кто удерживает эту коллекцию.
-  
-  VisualVM хорошо подходит для быстрого ответа на вопрос, что примерно занимает память. Для доказательства причины утечки обычно удобнее открыть тот же dump в Eclipse MAT и проверить `Dominator Tree` и `Path To GC Roots`.
+### Анализ дампа
+Если открыт `.hprof` файл, VisualVM работает как просмотрщик heap dump. В этом режиме вкладки `Monitor` нет, потому что процесс уже не выполняется.
+В heap dump стоит начинать с вкладки `Summary`, на ней можно увидеть:
+1. общий размер heap dump;
+2. количество классов;
+3. количество объектов;
+4. количество GC Roots;
+5. поток, в котором возник `OutOfMemoryError`;
+6. классы с большим количеством instances;
+7. классы с большим суммарным размером instances;
+8. dominators по retained size.
+
+**_Пример summary-страницы:_**
+```text
+Heap size: 66,312,720 B
+Classes: 1,892
+Instances: 84,521
+GC Roots: 1,153
+
+OutOfMemoryError Thread:
+"main" prio=5 tid=3 RUNNABLE
+
+Classes by Number of Instances:
+byte[]             10,360
+java.lang.String   10,211
+HashMap$Node        1,338
+
+Classes by Size of Instances:
+byte[]             32,956,056 B
+int[]              32,550,240 B
+java.lang.String      245,064 B
+
+Dominators by Retained Size:
+java.util.concurrent.ConcurrentHashMap  49,318,768 B  97.0%
+java.lang.Thread pool-1-thread-2         12,480,512 B  24.1%
+java.util.ArrayList                       8,192,144 B  15.8%
+```
+
+**_Как читать:_**
+1. `Heap size` показывает размер heap dump;
+2. `Classes` показывает количество классов в dump;
+3. `Instances` показывает количество объектов;
+4. `OutOfMemoryError Thread` показывает поток, в котором был создан dump при падении;
+5. `Classes by Number of Instances` помогает понять, каких объектов больше всего;
+6. `Classes by Size of Instances` помогает понять, какие классы занимают больше всего shallow heap;
+7. `Dominators by Retained Size` показывает объекты, которые удерживают значительную часть heap.
+
+На summary-странице полезно нажать:
+```text
+Dominators by Retained Size -> view all
+```
+
+После этого нужно отсортировать объекты по retained size и открыть самый крупный подозрительный объект. Часто это `ConcurrentHashMap`, `ArrayList`, `Thread`, cache-класс приложения или singleton.
+
+**Пример интерпретации:** если VisualVM показывает, что `ConcurrentHashMap` удерживает почти весь heap, нужно проверить, не является ли это static cache без лимита. Если крупный dominator это `Thread`, стоит проверить `ThreadLocal`, локальные переменные активного метода и задачи внутри thread pool. Если крупный dominator это `ArrayList`, нужно понять, кто удерживает эту коллекцию.
+
+VisualVM хорошо подходит для быстрого ответа на вопрос, что примерно занимает память. Для доказательства причины утечки обычно удобнее открыть тот же dump в Eclipse MAT и проверить `Dominator Tree` и `Path To GC Roots`.
 
 ## VisualVM vs Eclipse MAT
 VisualVM и Eclipse MAT частично пересекаются, но удобны для разных этапов диагностики.
