@@ -1268,43 +1268,6 @@ Heap dump и thread dump решают разные задачи, в связи �
 
 Если проблема связана с памятью, обычно нужен heap dump. Если проблема связана с зависанием, блокировкой или ожиданием, обычно нужен thread dump.
 
-## Анализ Heap Dump
-Представляет снимок всей кучи в момент времени, он содержит все объекты, их классы и ссылки между ними. Обычно снимают при `OutOfMemoryError` или подозрении на утечку памяти.
-
-Снять дамп можно следующим образом:
-```bash
-# Автоматически при OutOfMemoryError
--XX:+HeapDumpOnOutOfMemoryError
--XX:HeapDumpPath=/path/dumps
-
-# Вручную с работающего процесса
-jcmd <pid> GC.heap_dump /path/dump.hprof
-jmap -dump:format=b,file=/path/dump.hprof <pid>
-```
-
-### Анализ в Eclipse MAT
-Открыть `.hprof` файл в Eclipse MAT:
-- Leak Suspects Report: быстрая наводка на утечку
-- Dominator Tree: крупнейшие объекты которые удерживают память
-- Path to GC Roots: цепочка ссылок которая не даёт объекту собраться
-
-### Быстрый анализ без дампа
-```bash
-# Гистограмма классов — что занимает память
-jcmd <pid> GC.class_histogram
-
-# Статистика GC каждую секунду
-jstat -gcutil <pid> 1000
-
-# Сводка по heap
-jcmd <pid> GC.heap_info
-
-# Сводка по объектам, которые ждут вызова метода finalize() перед тем как GC их удалит
-jcmd <pid> GC.finalizer_info
-```
-
-Запустить `class_histogram` несколько раз с интервалом и смотреть что растёт.
-
 ## Java Flight Recorder (JFR)
 Встроенный профайлер с низкими накладными расходами (~1-2%), его можно включать в продакшене.
 ```bash
