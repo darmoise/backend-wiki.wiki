@@ -24,7 +24,7 @@ Heap dump не всегда нужен первым шагом, иногда д�
 5. проверить native memory, если ошибка связана с direct memory, metaspace или native thread;
 6. снять heap dump, если нужно понять, кто удерживает объекты.
 
-**Полезные команды:_**
+**_Полезные команды:_**
 ```bash
 # показывает запущенные Java-процессы и их main class или jar
 jps -l
@@ -56,8 +56,8 @@ jcmd <pid> GC.class_histogram > hist-3.txt
 
 Если одни и те же классы постоянно растут, это хороший кандидат для дальнейшего анализа.
 
-## Примеры диагностических команд
-1. команда `jps -l` показывает запущенные Java-процессы и их PID:
+**_Примеры диагностических команд_**
+- команда `jps -l` показывает запущенные Java-процессы и их PID:
   ```bash
   jps -l
   # Вывод
@@ -89,7 +89,7 @@ jcmd <pid> GC.class_histogram > hist-3.txt
   6. `GCT` показывает суммарное время GC.
   
   Если `O` после сборок продолжает расти и не возвращается к стабильному уровню, это признак роста live set или утечки; если `FGC` растет, а память почти не освобождается, нужно снимать heap dump.
-2. команда `GC.heap_info` показывает сводку по heap текущего процесса:
+- команда `GC.heap_info` показывает сводку по heap текущего процесса:
   ```bash
   jcmd <pid> GC.heap_info
   
@@ -110,7 +110,7 @@ jcmd <pid> GC.class_histogram > hist-3.txt
   Важно запомнить, что `GC.heap_info` дает быстрый снимок состояния памяти, но не показывает, какие объекты удерживают heap.
 
 
-3. Команда `GC.class_histogram` показывает, какие классы занимают память в heap в момент выполнения команды.
+- Команда `GC.class_histogram` показывает, какие классы занимают память в heap в момент выполнения команды.
    ```bash
    jcmd <pid> GC.class_histogram
    
@@ -161,7 +161,7 @@ jcmd <pid> GC.class_histogram > hist-3.txt
    ```
    
    `GC.class_histogram` подходит для быстрого ответа на вопрос, какие объекты сейчас занимают heap. Для ответа на вопрос, кто удерживает эти объекты, нужно смотреть heap dump, dominator tree и path to GC roots.
-4. Команда `Thread.print` показывает thread dump работающего процесса.
+- Команда `Thread.print` показывает thread dump работающего процесса.
    ```bash
    jcmd <pid> Thread.print
    ```
@@ -183,7 +183,7 @@ jcmd <pid> GC.class_histogram > hist-3.txt
    4. если heap dump показывает удержание памяти через этот поток, нужно проверить `ThreadLocalMap` и локальные переменные потока.
    
    Thread dump не показывает retained heap. Он помогает связать память с живыми потоками, зависшими задачами, thread pool и `ThreadLocal`.
-5. Команда `GC.heap_dump` снимает heap dump с работающего процесса.
+- Команда `GC.heap_dump` снимает heap dump с работающего процесса.
    ```bash
    jcmd <pid> GC.heap_dump /tmp/app.hprof
    ```
@@ -195,7 +195,7 @@ jcmd <pid> GC.class_histogram > hist-3.txt
    ```
    
    После этого файл можно открыть в VisualVM или Eclipse MAT. Для production важно помнить, что снятие dump может остановить приложение на время и создать большой файл.
-6. `jmap` можно использовать как альтернативу для снятия heap dump.
+- `jmap` можно использовать как альтернативу для снятия heap dump.
     ```bash
     jmap -dump:format=b,file=/tmp/app.hprof <pid>
     ```
@@ -207,7 +207,7 @@ jcmd <pid> GC.class_histogram > hist-3.txt
     ```
 
     Для новых JDK обычно удобнее начинать с `jcmd`, но `jmap` тоже часто встречается в инструкциях и старых runbook.
-7. Команда `VM.native_memory` нужна, когда проблема может быть не в Java heap, а в native memory. Например, direct buffers, Metaspace, thread stacks или native allocations.
+- Команда `VM.native_memory` нужна, когда проблема может быть не в Java heap, а в native memory. Например, direct buffers, Metaspace, thread stacks или native allocations.
    Запуск приложения должен быть с включенным Native Memory Tracking:
    ```bash
    java \
