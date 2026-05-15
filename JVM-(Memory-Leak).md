@@ -70,7 +70,7 @@ jcmd <pid> GC.class_histogram > hist-3.txt
   1. `19177` это PID Java-процесса;
   2. `wiki.jvm.memory.MemoryLeakLabApplication` это main class;
   3. этот PID можно передавать в `jcmd`, `jmap`, `jstack` и `jstat`.
-- команда `jstat -gcutil` показывает краткую статистику по heap и GC в процентах:
+- **команда `jstat -gcutil`** показывает краткую статистику по heap и GC в процентах:
   ```bash
   jstat -gcutil <pid> 1000
   # Вывод
