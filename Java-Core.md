@@ -82,7 +82,7 @@ int c = a + b;
 Пример:
 ```java
 byte x = 127;
-x++;
+x++; // или x+=1 потому оно эквивалентно `x = (byte) (x + 1);`
 System.out.println(x); // -128
 ```
 
@@ -90,8 +90,31 @@ System.out.println(x); // -128
 1. Само выражение `x + 1` вычисляется как `int`.
 2. Но при присваивании обратно в `byte` происходит narrowing conversion.
 
-# hashCode
+Но стоит обратить внимание на еще такой пример:
+```java
+byte x = 127;
+x = x + 1;
+System.out.println(x);
+```
 
+В данном случае он вообще не соберется, так как в Java арифметика продвигается минимум до `int`. Также стоит рассмотреть ситуацию с `final`, сл. код:
+```java
+final int a = 1;
+byte b = a + 1;
+
+System.out.println(b);
+```
+выведет 2 (так как тут compile time Path to 10k$PM - Senior Backend Interview Coach, соответственно, это аналогично варианту, если бы `byte b = 1 + 1;`), а вот код без `final` не скомилируется.
+При этом в таком случае будет ошибка компиляции:
+```java
+final int a = 128;
+byte b = a + 1;
+
+System.out.println(b);
+```
+потому что компилятор видит, что `129` не помещается в `byte`.
+
+# hashCode
 ## Поведение по умолчанию
 Если `hashCode()` не переопределён, то используется реализация из `Object`. Смысл по умолчанию состоит в identity based хэше, то есть в значении, связанном с идентичностью объекта, а не с его бизнес-состоянием.
 
@@ -149,6 +172,28 @@ String b = "Hello";
 
 System.out.println(a == b);           // false
 System.out.println(a.intern() == b);  // true
+```
+
+Также стоит рассмотреть пример с конкатенацией:
+```java
+String a = "he" + "llo";
+String b = "hello";
+
+String c = "he";
+String d = c + "llo";
+
+System.out.println(a == b); // true
+System.out.println(d == b); // false
+System.out.println(d.equals(b)); // true
+```
+
+Потому что `String a = "he" + "llo"` это конкатенация двух строковых литералов, а в `String d = c + "llo";` c - просто переменная, и это не является константным выражением compile-time (`c` же не `final`). Как итог, конкатенация выполняется во время выполнения программы, и создается новый объект `String` значение которого равно "hello", но ссылка другая.
+**Важно запомнить**, что `final` работает не всегда, если `final` переменная инициализируется не compile-time значением, то результат будет иной:
+```java
+final String c = new String("he");
+String d = c + "llo";
+
+System.out.println(d == "hello"); // false
 ```
 
 ## Кэширование hashCode у String
@@ -221,7 +266,44 @@ String широко используются в реализациях хэша,
 2. Типы параметров.
 3. Порядок параметров.
 
-Возвращаемый тип сам по себе не делает метод перегруженным.
+Возвращаемый тип сам по себе не делает метод перегруженным, например, нельзя так:
+```java
+public String getValue() { ... }
+public Integer getValue() { ... }
+```
+потому что для компилятора сигнатура одинаковая: getValue().
+
+### Приоритет выбора
+Упрощённо порядок такой:
+
+1. Точное совпадение типа.
+2. Расширение примитива (преобразование примитивна из "меньшего" к "большему", например `byte` -> `short -> `int -> `...`).
+3. Boxing / unboxing.
+4. Varargs.
+
+К итог, код ниже:
+```java
+static void call(int x) {
+    System.out.println("int");
+}
+
+static void call(Integer x) {
+    System.out.println("Integer");
+}
+
+static void call(long x) {
+    System.out.println("long");
+}
+
+static void call(int... x) {
+    System.out.println("varargs");
+}
+
+Byte b = 1;
+call(b); // int
+```
+выведет `"int"` потому что `byte` можно расширить до `int` или `long`, но `int` ближе.
+Во втором случае runtime-объект является String, но compile-time тип переменной — Object, поэтому выбирается call(Object).
 
 ## Переопределение (override) метода
 Переопределение представляет собой замену поведения метода в наследнике.
@@ -855,6 +937,28 @@ Map<K, V> map = new HashMap<>();
 Если переопределить только equals(), но не hashCode(), то два логически равных объекта могут попасть в разные бакеты. В итоге мы положим значение по одному объекту, а при поиске по другому, равному ему, HashMap его не найдет.
 Поэтому контракт такой: равные объекты обязаны иметь одинаковый hashCode().
 
+**Но есть ещё важный нюанс:** даже если мы ищем по тому же самому объекту, `equals()` может вообще не успеть сработать, если изменилось поле, участвующее в hashCode():
+```java
+User user = new User();
+user.setId(1L);
+
+Map<User, String> map = new HashMap<>();
+map.put(user, "Alex");
+
+user.setId(2L);
+
+System.out.println(map.get(user));
+System.out.println(map.containsKey(user));
+System.out.println(map.size());
+
+/*
+ * Если equals() и hashCode() построены по id, то результат будет:
+ * null
+ * false
+ * 1
+ */
+```
+
 ### Отличие HashMap
 #### WeakHashMap
 Хранит слабые ссылки на ключи. Т.е. запись в WeakHashMap будет автоматически удалена, когда на ее ключ не останется сильных ссылок.
@@ -1305,6 +1409,32 @@ System.out.println(x == y); // false
 Ограничение:
 1. Сравнивать обёртки через `==` нельзя, если важна логическая эквивалентность.
 2. Следует использовать `equals()` или распаковывать в примитив.
+
+Также стоит рассмотреть следующий пример:
+```java
+Integer a = 127;
+Integer b = 127;
+
+Integer c = 128;
+Integer d = 128;
+
+Integer e = new Integer(127);
+Integer f = Integer.valueOf(127);
+
+System.out.println(a == b); // true
+System.out.println(c == d); // false потому что верхняя граница это 127
+System.out.println(e == f); // false
+System.out.println(e.equals(f)); // true
+```
+
+**Важно понимать**, что `Integer.valueOf(127)` использует cache для значений [-128, 127], поэтому два объекта, созданные через `Integer.valueOf` будут ссылаться на один и тот же объект.
+Логику `Integer.valueOf(int)` можно описать примерно таких образом:
+```java
+if (i >= -128 && i <= 127) {
+    return IntegerCache.cache[i + 128];
+}
+return new Integer(i);
+```
 
 # Исключения
 Все ошибки и исключения в Java наследуются от `Throwable`.
