@@ -146,6 +146,63 @@ pool size = Tₙ × (Cₘ − 1) + 1
 8 × (3‑1) + 1 = 17
 ```
 
+### HikariCP в Kubernetes и connection budget
+В Kubernetes размер пула нужно считать не на один pod изолированно, а на весь deployment.
+
+Если задано:
+
+```yaml
+spring:
+  datasource:
+    hikari:
+      maximum-pool-size: 100
+```
+
+и запущено 10 pod-ов, сервис потенциально может открыть:
+
+```text
+100 * 10 = 1000 PostgreSQL connections
+```
+
+Если у PostgreSQL `max_connections = 300`, такой конфиг приведет к ошибкам подключения и ожиданию connection в HikariCP.
+
+Практический подход:
+
+```text
+per-pod pool size = available connection budget for service / max number of pods
+```
+
+Пример:
+
+```text
+PostgreSQL max_connections = 300
+reserve for admin, migrations, monitoring = 50
+reserve for other services = 50
+available for this service = 200
+max pods = 20
+
+per-pod pool size = 200 / 20 = 10
+```
+
+Важно считать не текущее число pod-ов, а максимум при autoscaling.
+
+Большой pool не равен высокой производительности. Если база реально может эффективно выполнять 30 активных запросов, 300 одновременных запросов чаще дадут lock contention, context switching, IO pressure и рост latency.
+
+Симптомы маленького pool-а:
+1. `active connections` постоянно около maximum;
+2. `pending threads` растет;
+3. `connection acquire time` растет;
+4. PostgreSQL при этом не загружен по CPU и IO.
+
+Симптомы слишком большого pool-а:
+1. PostgreSQL CPU или IO уже насыщены;
+2. много active queries;
+3. растут lock waits;
+4. latency растет, а throughput почти не увеличивается;
+5. много idle connections, которые держат ресурсы без пользы.
+
+Для диагностики смотрят Hikari metrics, `pg_stat_activity`, waits, locks, slow queries, `pg_stat_statements`, CPU, IO и `idle in transaction`.
+
 # Spring Data JPA/Hibernate
 Hibernate — это реализация JPA, которая позволяет работать с базой через Java-объекты, без необходимости писать SQL-запросы вручную.
 Spring Data JPA — это абстракция от Spring, которая позволяет использовать JPA (и, соответственно, Hibernate) через простые интерфейсы без лишнего шаблонного кода.
@@ -1077,3 +1134,623 @@ Optional<Account> findForUpdate(Long id);
 - `@Version`;
 - pessimistic lock;
 - корректный уровень изоляции и явный locking там, где это требуется.
+
+-----
+
+### Оценка
+
+**Балл:** 8/10
+**Уровень:** Senior- / Senior
+**Вердикт:** хороший ответ. Ты правильно объяснил `LazyInitializationException`, смысл Open Session in View и почему это спорный подход. Есть несколько неточностей в формулировках, но по сути ты ответил сильно.
+
+### Что хорошо
+
+Ты правильно сказал:
+
+* `LazyInitializationException` возможен, если `customer` lazy и Hibernate session уже закрыта;
+* без внешнего `@Transactional` `findById()` может отработать в короткой транзакции, после чего entity станет detached;
+* при обращении к `invoice.getCustomer().getName()` Hibernate уже не сможет догрузить `customer`;
+* Open Session in View держит Hibernate session открытой дольше, включая web/view layer;
+* это удобно для разработки, но опасно для production;
+* OSIV может приводить к дополнительным запросам уже вне нормальной бизнес-транзакции;
+* лучше не использовать OSIV как универсальное решение;
+* простой фикс — добавить `@Transactional(readOnly = true)` на service-метод.
+
+### Уточнения
+
+Не “во время всего SQL-запроса”, а **во время всего HTTP request**.
+
+Open Session in View означает примерно:
+
+```text
+HTTP request начался
+  -> открыли Hibernate Session / EntityManager
+  -> controller
+  -> service
+  -> repository
+  -> view rendering / JSON serialization
+HTTP request закончился
+  -> закрыли Session
+```
+
+То есть lazy association может догрузиться даже в controller/view/serializer-слое.
+
+И ещё момент: `@Transactional(readOnly = true)` — нормальное исправление, но не всегда лучшее. Оно решает проблему с открытым persistence context внутри service-метода:
+
+```java
+@Transactional(readOnly = true)
+public InvoiceDto getInvoice(UUID id) {
+    Invoice invoice = invoiceRepository.findById(id).orElseThrow();
+
+    return new InvoiceDto(
+        invoice.getId(),
+        invoice.getCustomer().getName()
+    );
+}
+```
+
+Но если ты заранее знаешь, что нужен `customer`, лучше явно загрузить его:
+
+```java
+@Query("""
+    select i
+    from Invoice i
+    join fetch i.customer
+    where i.id = :id
+""")
+Optional<Invoice> findByIdWithCustomer(UUID id);
+```
+
+Или сразу DTO projection:
+
+```java
+@Query("""
+    select new com.company.InvoiceDto(i.id, c.name)
+    from Invoice i
+    join i.customer c
+    where i.id = :id
+""")
+Optional<InvoiceDto> findDtoById(UUID id);
+```
+
+Для read API projection часто лучше, потому что не тащит лишний entity graph.
+
+### Как ответить сильнее
+
+На интервью можно сказать так:
+
+> Да, здесь может быть `LazyInitializationException`, если OSIV выключен и метод не выполняется внутри внешней транзакции. `findById()` загрузит `Invoice`, но `customer` останется lazy proxy. После выхода из repository-метода persistence context может закрыться, entity станет detached. Когда мы потом вызовем `invoice.getCustomer().getName()`, Hibernate попытается lazy-load association, но session уже закрыта, поэтому получим `LazyInitializationException`.
+>
+> Open Session in View решает это тем, что держит session открытой до конца HTTP request, поэтому lazy loading может происходить даже во время JSON-сериализации или рендеринга view. Но это спорно: запросы в БД начинают появляться вне service layer, сложнее контролировать SQL, легко получить N+1, дольше удерживаются ресурсы, а границы транзакций становятся менее очевидными.
+>
+> Я бы исправлял не включением OSIV, а явной загрузкой нужных данных в service/repository layer: `@Transactional(readOnly = true)`, `JOIN FETCH`, `@EntityGraph` или DTO projection. Для API, где нужен только `invoiceId` и `customerName`, я бы скорее выбрал DTO projection.
+
+### Что подтянуть
+
+* `LazyInitializationException`;
+* `Open Session in View`;
+* lazy proxy;
+* detached entity;
+* service-layer transaction boundary;
+* `JOIN FETCH` vs DTO projection;
+* почему JSON-сериализация entity — плохая идея.
+
+### Следующий вопрос: Hibernate optimistic locking
+
+Есть entity:
+
+```java
+@Entity
+public class Invoice {
+
+    @Id
+    private UUID id;
+
+    private BigDecimal amount;
+
+    private InvoiceStatus status;
+
+    @Version
+    private Long version;
+}
+```
+
+Два пользователя одновременно открыли один и тот же invoice со статусом `NEW`.
+
+Пользователь A меняет статус на `PAID`.
+Пользователь B почти одновременно меняет amount.
+
+Оба сохраняют изменения.
+
+Вопросы:
+
+1. Что делает `@Version`?
+2. Что произойдёт при конкурентном обновлении?
+3. Какой SQL примерно сгенерирует Hibernate?
+4. Как правильно обработать ошибку optimistic locking в API?
+
+
+-----
+
+### Оценка
+
+**Балл:** 7/10
+**Уровень:** Strong Middle / Senior-
+**Вердикт:** ты правильно понял идею `@Version` и optimistic locking: Hibernate добавляет проверку версии в `UPDATE`, и если строка уже изменилась, будет exception. Но ответу не хватило точного SQL, обработки HTTP-статуса и аккуратности в выборе pessimistic locking “для денег”.
+
+### Что хорошо
+
+Ты правильно сказал:
+
+* `@Version` используется для optimistic locking;
+* при update Hibernate проверяет версию;
+* если другая транзакция уже обновила строку, будет `OptimisticLockException`;
+* optimistic locking хорошо подходит, когда конфликты редкие;
+* pessimistic locking может быть вариантом, если конфликты частые или надо жёстко сериализовать доступ;
+* в API надо вернуть понятное сообщение пользователю.
+
+### Что уточнить
+
+`@Version` не просто “добавляет версию в части при апдейте”, а делает примерно так:
+
+```sql
+update invoice
+set amount = ?,
+    status = ?,
+    version = version + 1
+where id = ?
+  and version = ?
+```
+
+Если пользователь A прочитал invoice с `version = 1`, он обновит:
+
+```sql
+update invoice
+set status = 'PAID',
+    version = 2
+where id = '...'
+  and version = 1;
+```
+
+Успешно: обновлена 1 строка.
+
+Пользователь B тоже читал старую версию `version = 1`. Он пытается обновить:
+
+```sql
+update invoice
+set amount = 1000,
+    version = 2
+where id = '...'
+  and version = 1;
+```
+
+Но в БД уже `version = 2`, поэтому `updated rows = 0`. Hibernate понимает, что entity была конкурентно изменена, и бросает optimistic locking exception.
+
+### Важный нюанс про “деньги”
+
+Ты сказал:
+
+> В данном случае дело в деньгах, поэтому я бы делал пессимистичную.
+
+Это не всегда так. Деньги сами по себе не означают “нужен pessimistic lock”.
+
+Senior-ответ лучше такой:
+
+> Если это редактирование invoice в UI, где конфликты редкие, optimistic locking обычно нормальный выбор. Он не держит блокировки долго и хорошо масштабируется.
+> Если это операция списания денег, изменение баланса или критичная последовательность операций, где нельзя даже временно допускать гонки, я бы смотрел на модель: row-level lock через `SELECT FOR UPDATE`, атомарный `UPDATE ... WHERE balance >= amount`, отдельный ledger, идемпотентность и транзакционные ограничения. Pessimistic lock — один из вариантов, но не автоматический ответ на всё, что связано с деньгами.
+
+Для финансов часто лучше не “перезаписывать баланс”, а вести ledger/проводки и защищать операции идемпотентностью и constraints.
+
+### Как обработать в API
+
+Обычно варианты:
+
+#### 1. `409 Conflict`
+
+Если пользователь редактировал старую версию ресурса:
+
+```http
+409 Conflict
+```
+
+Тело:
+
+```json
+{
+  "code": "INVOICE_CONCURRENTLY_MODIFIED",
+  "message": "Invoice was changed by another user. Please reload and try again."
+}
+```
+
+Это хорошо для UI: пользователь должен перечитать актуальное состояние.
+
+#### 2. Retry
+
+Для технических фоновых операций можно сделать retry, но осторожно. Нельзя просто blindly retry для пользовательского изменения, иначе можно затереть чужие данные.
+
+Например:
+
+* для идемпотентной технической операции retry допустим;
+* для ручного редактирования лучше вернуть `409 Conflict`;
+* для бизнес-операции нужно заново перечитать состояние и проверить правила.
+
+### Как ответить сильнее
+
+> `@Version` добавляет optimistic locking. Hibernate хранит версию entity и при update добавляет её в `WHERE`: `where id = ? and version = ?`, а саму версию увеличивает. Если другая транзакция уже обновила эту строку, версия в БД изменилась, update затронет 0 строк, и Hibernate бросит `OptimisticLockException` / `ObjectOptimisticLockingFailureException`.
+>
+> В примере оба пользователя прочитали invoice с одной версией. Первый commit пройдёт и увеличит version. Второй при commit получит optimistic lock exception, потому что пытается обновить старую версию.
+>
+> В API я бы для пользовательского редактирования вернул `409 Conflict` с понятным сообщением: ресурс был изменён, перечитайте данные и повторите действие. Для технических идемпотентных операций можно рассмотреть retry после повторного чтения.
+>
+> Pessimistic locking я бы выбирал не просто потому, что “деньги”, а если реально нужны сериализация доступа и блокировка строки на время транзакции. У него есть цена: ожидания, deadlocks, снижение throughput.
+
+### Следующий вопрос: pessimistic locking
+
+Есть метод:
+
+```java
+@Transactional
+public void payInvoice(UUID invoiceId) {
+    Invoice invoice = invoiceRepository.findById(invoiceId).orElseThrow();
+
+    if (invoice.getStatus() == InvoiceStatus.PAID) {
+        return;
+    }
+
+    invoice.setStatus(InvoiceStatus.PAID);
+}
+```
+
+Два запроса одновременно вызывают `payInvoice()` для одного invoice.
+
+Вопросы:
+
+1. Какая race condition здесь возможна?
+2. Как исправить через pessimistic locking в JPA?
+3. Какой SQL примерно будет под капотом в PostgreSQL?
+4. Какие минусы у pessimistic locking в production?
+
+----
+
+### Оценка
+
+**Балл:** 7.5/10
+**Уровень:** Strong Middle / Senior-
+**Вердикт:** ответ хороший. Ты правильно описал race condition, правильно предложил `@Lock(PESSIMISTIC_WRITE)` / `SELECT FOR UPDATE`, и хорошо назвал production-минусы. До Senior не хватило нюанса: даже если сейчас метод “просто ставит PAID”, обычно рядом есть side effects, и именно они делают гонку опасной.
+
+### Что хорошо
+
+Ты правильно сказал:
+
+* оба запроса могут одновременно прочитать invoice со статусом `NEW`;
+* оба пройдут проверку `if status == PAID`;
+* оба могут попытаться пометить invoice как `PAID`;
+* для блокировки можно сделать метод `findByIdForUpdate`;
+* в JPA можно использовать `@Lock(LockModeType.PESSIMISTIC_WRITE)`;
+* под капотом это примерно `SELECT ... FOR UPDATE`;
+* минусы: ожидание блокировок, снижение throughput, lock timeout, deadlocks.
+
+### Важный production-нюанс
+
+Ты верно заметил:
+
+> Если метод только ставит `PAID`, то вроде бы ничего страшного.
+
+Да, если операция строго идемпотентная и side effects нет, двойное выставление `PAID` может быть не проблемой.
+
+Но в реальной системе рядом часто есть:
+
+```java
+if (invoice.getStatus() != PAID) {
+    invoice.setStatus(PAID);
+    paymentProvider.charge(...);
+    kafkaTemplate.send(...);
+    receiptRepository.save(...);
+}
+```
+
+И тогда race condition уже опасна:
+
+```text
+1. Request A прочитал NEW
+2. Request B прочитал NEW
+3. A списал деньги / отправил событие / создал receipt
+4. B тоже списал деньги / отправил событие / создал receipt
+```
+
+То есть проблема не только в финальном статусе, а в **двойном выполнении side effects**.
+
+### Как сделать pessimistic locking
+
+В репозитории:
+
+```java
+public interface InvoiceRepository extends JpaRepository<Invoice, UUID> {
+
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("select i from Invoice i where i.id = :id")
+    Optional<Invoice> findByIdForUpdate(@Param("id") UUID id);
+}
+```
+
+В сервисе:
+
+```java
+@Transactional
+public void payInvoice(UUID invoiceId) {
+    Invoice invoice = invoiceRepository.findByIdForUpdate(invoiceId)
+        .orElseThrow();
+
+    if (invoice.getStatus() == InvoiceStatus.PAID) {
+        return;
+    }
+
+    invoice.setStatus(InvoiceStatus.PAID);
+}
+```
+
+В PostgreSQL это примерно:
+
+```sql
+select *
+from invoice
+where id = ?
+for update;
+```
+
+Первый запрос возьмёт row-level lock. Второй запрос на тот же invoice будет ждать, пока первая транзакция завершится. После этого он перечитает строку и увидит уже `PAID`.
+
+### Что ещё можно сделать кроме pessimistic lock
+
+Для такого простого кейса иногда лучше атомарный conditional update:
+
+```sql
+update invoice
+set status = 'PAID'
+where id = :id
+  and status <> 'PAID';
+```
+
+И проверить количество обновлённых строк.
+
+Если `updated rows = 1`, значит именно этот запрос перевёл invoice в `PAID` и может делать дальнейшие действия.
+
+Если `updated rows = 0`, значит invoice уже был оплачен или не найден.
+
+В Spring Data:
+
+```java
+@Modifying
+@Query("""
+    update Invoice i
+    set i.status = 'PAID'
+    where i.id = :id
+      and i.status <> 'PAID'
+""")
+int markPaidIfNotPaid(@Param("id") UUID id);
+```
+
+Но если после этого есть сложная логика, чтение связанных данных и side effects, надо аккуратно проектировать транзакцию, outbox и идемпотентность.
+
+### Как ответить сильнее
+
+> Здесь race condition в том, что два запроса могут одновременно прочитать invoice в статусе `NEW`, оба пройти проверку и оба выполнить бизнес-действия. Если метод только выставляет статус, это может быть не страшно, но если рядом есть списание денег, создание receipt или отправка события, можно получить двойной side effect.
+>
+> Один вариант исправления — pessimistic locking: в репозитории сделать метод с `@Lock(PESSIMISTIC_WRITE)`, который под PostgreSQL даст `SELECT ... FOR UPDATE`. Тогда первый поток заблокирует строку до конца транзакции, а второй будет ждать и после разблокировки увидит уже обновлённый статус.
+>
+> Минусы pessimistic locking: блокировки держатся до commit, падает throughput, появляются lock waits, возможны deadlocks и timeouts. Поэтому для простых переходов статуса иногда лучше атомарный `UPDATE ... WHERE status <> 'PAID'` с проверкой affected rows, а для side effects — outbox и идемпотентность.
+
+### Следующий вопрос: JPA каскады и orphanRemoval
+
+Есть entity:
+
+```java
+@Entity
+public class Order {
+
+    @OneToMany(mappedBy = "order", cascade = CascadeType.ALL, orphanRemoval = true)
+    private List<OrderItem> items = new ArrayList<>();
+}
+```
+
+```java
+@Entity
+public class OrderItem {
+
+    @ManyToOne
+    private Order order;
+}
+```
+
+Вопросы:
+
+1. Что делает `cascade = CascadeType.ALL`?
+2. Что делает `orphanRemoval = true`?
+3. В чём разница между `orphanRemoval = true` и `CascadeType.REMOVE`?
+4. Какие production-проблемы можно получить, если неаккуратно использовать каскады?
+
+----
+
+### Оценка
+
+**Балл:** 7/10
+**Уровень:** Strong Middle / Senior-
+**Вердикт:** смысл ты понял правильно: `cascade` распространяет операции на дочерние entity, `orphanRemoval` удаляет “сирот”, а неосторожные каскады могут снести лишние данные. До Senior не хватило точности по `CascadeType.ALL`, owning side и конкретной разнице `orphanRemoval` vs `CascadeType.REMOVE`.
+
+### Что хорошо
+
+Ты правильно сказал:
+
+* cascade управляет тем, что делать с дочерними объектами при операциях над родителем;
+* `CascadeType.REMOVE` удаляет child при удалении parent;
+* `orphanRemoval = true` удаляет child, если он больше не принадлежит parent;
+* неосторожные каскады могут привести к массовому удалению данных.
+
+### Уточнение по `CascadeType.ALL`
+
+`CascadeType.ALL` — это не только удаление. Это набор каскадов:
+
+```java
+PERSIST
+MERGE
+REMOVE
+REFRESH
+DETACH
+```
+
+То есть если мы сохраняем `Order`, Hibernate может сохранить новые `OrderItem`; если merge’им detached `Order`, может merge’ить items; если удаляем `Order`, может удалить items. В JPA `cascade` и `orphanRemoval` являются настройками связи `@OneToMany`; `orphanRemoval` применяется к элементам коллекции, когда они перестают быть связаны с parent. ([Jakarta EE][1])
+
+### `orphanRemoval = true`
+
+Пример:
+
+```java
+@Transactional
+public void removeItem(UUID orderId, UUID itemId) {
+    Order order = orderRepository.findById(orderId).orElseThrow();
+
+    OrderItem item = order.getItems().stream()
+        .filter(i -> i.getId().equals(itemId))
+        .findFirst()
+        .orElseThrow();
+
+    order.getItems().remove(item);
+    item.setOrder(null);
+}
+```
+
+Если `orphanRemoval = true`, то при flush Hibernate поймёт: `OrderItem` больше не находится в коллекции parent’а, значит это orphan, и его надо удалить из БД.
+
+То есть `orphanRemoval` срабатывает **не только при удалении parent**, а при удалении child из relationship.
+
+### `CascadeType.REMOVE` vs `orphanRemoval`
+
+Разница такая:
+
+```java
+cascade = CascadeType.REMOVE
+```
+
+означает:
+
+> Если удаляем parent, удалить и children.
+
+Например:
+
+```java
+entityManager.remove(order);
+```
+
+Тогда удалятся и `OrderItem`.
+
+А:
+
+```java
+orphanRemoval = true
+```
+
+означает:
+
+> Если child убрали из parent collection, удалить child из БД.
+
+Например:
+
+```java
+order.getItems().remove(item);
+```
+
+Hibernate User Guide тоже формулирует `CascadeType.REMOVE` как удаление child entity вместе с parent. ([docs.hibernate.org][2])
+
+### Важный нюанс: owning side
+
+У тебя связь bidirectional:
+
+```java
+@OneToMany(mappedBy = "order", cascade = CascadeType.ALL, orphanRemoval = true)
+private List<OrderItem> items = new ArrayList<>();
+```
+
+```java
+@ManyToOne
+private Order order;
+```
+
+Здесь owning side — `OrderItem.order`, потому что `mappedBy = "order"` стоит на стороне `Order`.
+
+Поэтому в коде лучше поддерживать обе стороны связи через helper-методы:
+
+```java
+@Entity
+public class Order {
+
+    @OneToMany(mappedBy = "order", cascade = CascadeType.ALL, orphanRemoval = true)
+    private List<OrderItem> items = new ArrayList<>();
+
+    public void addItem(OrderItem item) {
+        items.add(item);
+        item.setOrder(this);
+    }
+
+    public void removeItem(OrderItem item) {
+        items.remove(item);
+        item.setOrder(null);
+    }
+}
+```
+
+Если менять только одну сторону связи, можно получить неожиданное поведение, особенно в рамках текущего persistence context.
+
+### Production-проблемы
+
+Ты очень правильно сказал про риск “почистить полбазы”. Конкретнее:
+
+1. **Каскады на `ManyToMany` опасны.**
+   Если поставить `CascadeType.REMOVE` между, например, `User` и `Role`, удаление одного user может попытаться удалить shared role, которая нужна другим users.
+
+2. **Большой graph deletion.**
+   Удаление одного parent может привести к огромному числу `DELETE` по child-таблицам, долгим транзакциям, lock’ам и deadlock’ам.
+
+3. **Неожиданные merge/persist cascade.**
+   `CascadeType.ALL` может сохранить или merge’ить большой граф объектов, хотя ты хотел изменить только parent.
+
+4. **Проблемы с audit/history.**
+   Для финансовых/юридически значимых данных физическое удаление child через orphan removal может быть недопустимо. Нужен soft delete, archive или status.
+
+5. **Производительность.**
+   Hibernate может генерировать много отдельных SQL-запросов вместо bulk operation.
+
+### Как ответить сильнее
+
+> `CascadeType.ALL` означает, что операции `persist`, `merge`, `remove`, `refresh`, `detach` будут распространяться от `Order` к `OrderItem`. Например, при сохранении order могут сохраниться новые items, а при удалении order удалятся его items.
+>
+> `orphanRemoval = true` — это отдельная настройка жизненного цикла child entity. Если `OrderItem` убрали из коллекции `order.items`, Hibernate считает его orphan и удаляет из БД при flush.
+>
+> Разница такая: `CascadeType.REMOVE` работает, когда удаляется parent. `orphanRemoval` работает, когда child отсоединяется от parent relationship.
+>
+> В production я бы осторожно использовал `CascadeType.ALL`. Он нормален для composition, где child не имеет смысла без parent, например `Order -> OrderItem`. Но опасен для shared associations, особенно `ManyToMany`, потому что можно случайно удалить общие данные или большой граф entity.
+
+### Следующий вопрос: PostgreSQL isolation levels
+
+Переходим к PostgreSQL, это прямо важно по вакансии.
+
+Объясни:
+
+**Какие аномалии возможны на уровне изоляции `READ COMMITTED` в PostgreSQL?**
+
+И пример:
+
+```text
+Transaction A:
+1. select balance from account where id = 1;
+2. ...
+3. select balance from account where id = 1;
+
+Transaction B между этими select:
+1. update account set balance = balance - 100 where id = 1;
+2. commit;
+```
+
+Что увидит Transaction A при втором `select` на `READ COMMITTED`?
+
+[1]: https://jakarta.ee/specifications/persistence/3.1/apidocs/jakarta.persistence/jakarta/persistence/onetomany?utm_source=chatgpt.com "OneToMany (Jakarta Persistence API documentation)"
+[2]: https://docs.hibernate.org/orm/6.6/userguide/html_single/?utm_source=chatgpt.com "Hibernate ORM User Guide"

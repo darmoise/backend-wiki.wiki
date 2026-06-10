@@ -1060,6 +1060,305 @@ public class CheckoutService {
 ## Главная проблема — технический долг
 Флаги необходимо удалять после раскатки. Накопившиеся старые флаги превращаются в мёртвый код. Хорошая практика — заводить задачу на удаление флага сразу при его создании.
 
+# Практические уточнения по Spring lifecycle и auto-configuration
+## Auto-configuration и пользовательские bean-ы
+Spring Boot auto-configuration обычно применяется после регистрации пользовательских конфигураций приложения. Поэтому starter может объявить дефолтный bean через `@ConditionalOnMissingBean`, а пользовательский bean из приложения будет иметь приоритет.
+
+Пример:
+
+```java
+@Bean
+@ConditionalOnMissingBean(ExternalClient.class)
+public ExternalClient externalClient(WebClient.Builder builder,
+                                     ExternalClientProperties properties) {
+    return new DefaultExternalClient(
+        builder.baseUrl(properties.getBaseUrl()).build()
+    );
+}
+```
+
+Если приложение уже объявило свой `ExternalClient`, условие не выполнится и starter не создаст дефолтную реализацию.
+
+## Порядок auto-configuration
+Если одна auto-configuration зависит от другой, порядок нужно указывать явно.
+
+Для Spring Boot 3:
+
+```java
+@AutoConfiguration(after = WebClientAutoConfiguration.class)
+public class MyClientAutoConfiguration {
+}
+```
+
+Для старого стиля:
+```java
+@AutoConfigureAfter(WebClientAutoConfiguration.class)
+public class MyClientAutoConfiguration {
+}
+```
+
+Это не управляет порядком создания всех bean-ов напрямую. Это управляет порядком применения auto-configuration classes, что важно для условий и регистрации bean definitions.
+
+## `AutoConfiguration.imports`, `@Import` и `@ComponentScan`
+Для полноценного Spring Boot starter-а auto-configuration нужно регистрировать через файл:
+
+```text
+META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports
+```
+
+Внутри файла перечисляются классы auto-configuration:
+
+```text
+com.company.client.MyClientAutoConfiguration
+```
+
+`@Import` является рабочим ручным механизмом. Его удобно использовать внутри auto-configuration для разбиения конфигурации на части:
+
+```java
+@AutoConfiguration
+@Import({
+    MyClientWebClientConfiguration.class,
+    MyClientMetricsConfiguration.class,
+    MyClientResilienceConfiguration.class
+})
+@EnableConfigurationProperties(MyClientProperties.class)
+public class MyClientAutoConfiguration {
+}
+```
+
+Но если сервис должен вручную писать:
+
+```java
+@SpringBootApplication
+@Import(MyClientConfiguration.class)
+public class OrderApplication {
+}
+```
+
+то это уже ближе к shared library, а не к полноценному starter-у.
+
+`@ComponentScan` внутри starter-а обычно плохая идея. Auto-configuration classes не должны быть целью component scan. Иначе можно случайно подтянуть лишние bean-ы, усложнить условия подключения и получить неожиданные конфликты.
+
+## BeanFactoryPostProcessor и BeanPostProcessor
+`BeanFactoryPostProcessor` и `BeanPostProcessor` работают на разных этапах lifecycle.
+
+`BeanFactoryPostProcessor` вызывается после чтения конфигураций и создания `BeanDefinition`, но до создания объектов bean-ов. На этом этапе можно менять metadata будущего bean-а:
+
+```java
+public class CustomBeanFactoryPostProcessor implements BeanFactoryPostProcessor {
+
+    @Override
+    public void postProcessBeanFactory(ConfigurableListableBeanFactory beanFactory) {
+        BeanDefinition beanDefinition = beanFactory.getBeanDefinition("externalClient");
+        beanDefinition.setLazyInit(true);
+        beanDefinition.setScope(BeanDefinition.SCOPE_SINGLETON);
+        beanDefinition.getPropertyValues().add("url", "https://api.example.com");
+    }
+}
+```
+
+`BeanPostProcessor` вызывается уже для реального объекта bean-а: до и после initialization callbacks. На этом этапе можно проверить аннотации, изменить состояние объекта или вернуть proxy вместо оригинала.
+
+```java
+public class MetricsBeanPostProcessor implements BeanPostProcessor {
+
+    @Override
+    public Object postProcessAfterInitialization(Object bean, String beanName) {
+        if (bean.getClass().isAnnotationPresent(Monitored.class)) {
+            return createProxy(bean);
+        }
+        return bean;
+    }
+}
+```
+
+Практическая формулировка:
+
+```text
+BeanFactoryPostProcessor работает с BeanDefinition.
+BeanPostProcessor работает с объектом bean-а.
+```
+
+AOP в Spring концептуально ближе к `BeanPostProcessor`: Spring создает bean, понимает, что ему нужен advice, и возвращает proxy.
+
+## `@Configuration` full mode и lite mode
+`@Configuration` в full mode проксируется через CGLIB. Это нужно, чтобы inter-bean method calls проходили через Spring context.
+
+```java
+@Configuration
+public class AppConfig {
+
+    @Bean
+    public ServiceA serviceA() {
+        return new ServiceA(serviceB());
+    }
+
+    @Bean
+    public ServiceB serviceB() {
+        return new ServiceB();
+    }
+}
+```
+
+Вызов `serviceB()` внутри `serviceA()` выглядит как обычный Java-вызов, но Spring перехватывает его и возвращает singleton `ServiceB` из context.
+
+Если заменить `@Configuration` на `@Component`, `@Bean`-методы могут быть зарегистрированы, но класс будет работать в lite mode. Внутренний вызов `serviceB()` станет обычным Java-вызовом и может создать новый объект, не тот singleton, который лежит в context.
+
+Если используется:
+
+```java
+@Configuration(proxyBeanMethods = false)
+public class AppConfig {
+}
+```
+
+то поведение тоже ближе к lite mode. Это нормально, если `@Bean`-методы независимы. Если зависимость нужна, лучше передавать ее параметром:
+
+```java
+@Configuration(proxyBeanMethods = false)
+public class AppConfig {
+
+    @Bean
+    public ServiceA serviceA(ServiceB serviceB) {
+        return new ServiceA(serviceB);
+    }
+
+    @Bean
+    public ServiceB serviceB() {
+        return new ServiceB();
+    }
+}
+```
+
+## Request scope внутри singleton
+Если singleton зависит от request-scoped bean-а, Spring обычно внедряет не сам request object, а scoped proxy.
+
+```java
+@Component
+@RequestScope
+public class RequestContext {
+    private String userId;
+    private String traceId;
+}
+```
+
+```java
+@Service
+public class OrderService {
+
+    private final RequestContext requestContext;
+
+    public OrderService(RequestContext requestContext) {
+        this.requestContext = requestContext;
+    }
+}
+```
+
+В поле singleton-а попадает proxy. Во время конкретного HTTP request proxy достает актуальный `RequestContext` из request scope.
+
+Альтернатива:
+
+```java
+@Service
+public class OrderService {
+
+    private final ObjectProvider<RequestContext> requestContextProvider;
+
+    public OrderService(ObjectProvider<RequestContext> requestContextProvider) {
+        this.requestContextProvider = requestContextProvider;
+    }
+
+    public void createOrder() {
+        RequestContext requestContext = requestContextProvider.getObject();
+    }
+}
+```
+
+Важное ограничение: request scope не работает автоматически в `@Async`, scheduler-ах и Kafka listener-ах. Там нет обычного HTTP request context.
+
+## Prototype внутри singleton
+Если prototype bean внедрен в singleton напрямую, он не будет новым на каждый вызов метода. Он создастся один раз при создании singleton-а.
+
+```java
+@Service
+public class ReportService {
+
+    private final ReportBuilder reportBuilder;
+
+    public ReportService(ReportBuilder reportBuilder) {
+        this.reportBuilder = reportBuilder;
+    }
+}
+```
+
+Чтобы получать новый prototype каждый раз, используют `ObjectProvider` или `@Lookup`.
+
+```java
+@Service
+public class ReportService {
+
+    private final ObjectProvider<ReportBuilder> reportBuilderProvider;
+
+    public Report buildReport(List<String> rows) {
+        ReportBuilder reportBuilder = reportBuilderProvider.getObject();
+        rows.forEach(reportBuilder::addRow);
+        return reportBuilder.build();
+    }
+}
+```
+
+## `@EventListener` и `@TransactionalEventListener`
+`@EventListener` обрабатывает событие как обычный application event. Если событие опубликовано внутри транзакционного метода, listener может выполниться до commit транзакции.
+
+```java
+@Component
+public class InvoiceEventListener {
+
+    @EventListener
+    public void handle(InvoiceCreatedEvent event) {
+        // может выполниться до commit той транзакции, где событие опубликовано
+    }
+}
+```
+
+`@TransactionalEventListener` привязывает обработку события к фазе транзакции.
+
+```java
+@Component
+public class InvoiceTransactionalEventListener {
+
+    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
+    public void handleAfterCommit(InvoiceCreatedEvent event) {
+        // выполнится только после успешного commit
+    }
+}
+```
+
+Практический смысл: если нужно реагировать только на успешно сохраненное состояние, используют `AFTER_COMMIT`.
+
+Но это не замена outbox для надежной интеграции с Kafka или внешней системой. Если приложение упало после commit, но до отправки события во внешний broker, событие может потеряться. Для надежной публикации используют transactional outbox.
+
+## Circular dependency
+Циклическая зависимость вида:
+
+```text
+AService -> BService -> AService
+```
+
+обычно указывает на плохие границы ответственности. При constructor injection такой граф часто не соберется.
+
+Технические обходы существуют:
+1. `@Lazy`;
+2. `ObjectProvider`;
+3. setter injection.
+
+Но для бизнес-логики правильнее сначала пересмотреть дизайн:
+1. вынести общую логику в третий сервис;
+2. разделить ответственность;
+3. заменить обратный вызов на domain event;
+4. выделить более узкий interface;
+5. убрать двустороннее знание сервисов друг о друге.
+
 # Источники
 1. https://spring-projects.ru/guides/lessons/lesson-2/
 2. https://habr.com/ru/articles/222579/
