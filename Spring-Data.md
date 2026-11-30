@@ -28,6 +28,7 @@ ORM хорошо подходит для типового CRUD и доменно
 
 # JDBC (Java Database Connectivity)
 Это универсальный интерфейс для работы Java-приложений с базами данных. Он не ограничивается какой-то одной СУБД, а поддерживает любой тип базы данных, для которой существует JDBC-драйвер (как SQL, так и NoSQL).
+Низкоуровневый API (Statement, PreparedStatement, CallableStatement, транзакции JDBC, вызов процедур в pgJDBC): см. JDBC.md.
 
 ## JdbcTemplate
 `JdbcTemplate` представляет собой Spring обертку над JDBC, которая убирает шаблонный код вокруг:
@@ -456,7 +457,7 @@ for (Order o : orders) {
 
 ### Методы решения
 - JOIN FETCH. **ВАЖНО:** не LEFT JOIN или RIGHT JOIN, так как в этом случае также будет lazy. FETCH говорит Hibernate, что ассоциации нужно инициализировать прямо в этом запросе вместе с основной выборкой. **ОДНАКО:** это касается только HQL, если мы говорим про SQL, то можем использовать любой JOIN;
-- Entity Graph - декларативный способ сказать Hibernate: "При выполнении этого запроса подгрузи ассоциацию customer сразу, в одном SQL-запросе, а не лениво";
+- Entity Graph - декларативно описывает fetch plan (какие ассоциации загрузить вместе с корневой сущностью); конкретная стратегия (JOIN или дополнительные select) зависит от Hibernate, версии и запроса, это не гарантия одного SQL. Подробнее: раздел `@EntityGraph`: что гарантирует, а чего не гарантирует;
 ```java
 @EntityGraph(attributePaths = "customer")
 List<Order> findAll();
@@ -481,6 +482,25 @@ List<OrderDto> findOrdersWithCustomerNames(); // для DTO
 List<OrderView> findOrders(); // для интерфейса
 ```
 
+### `@EntityGraph`: что гарантирует, а чего не гарантирует
+
+`@EntityGraph(attributePaths = "items")` описывает **fetch plan** — какие связи/атрибуты нужно загрузить при операции. Это **не контракт на ровно один SQL-запрос** и не обещание, что Hibernate всегда сформирует один `JOIN`. Реальная стратегия зависит от Hibernate/JPA provider, версии, запроса, типа association и других fetch-настроек. В простом случае Hibernate может сделать JOIN, но корректность и стоимость надо проверять SQL-логами, Hibernate statistics и профилированием.
+
+**Не гарантируется:**
+- строго один SQL (возможны secondary selects и другие fetching strategies);
+- отсутствие N+1 для всех остальных associations, не включённых в граф;
+- корректная и дешёвая SQL-level pagination при `JOIN FETCH` коллекций (`OneToMany`): JOIN размножает строки; Hibernate может делать пагинацию в памяти или предупреждать/ошибаться в зависимости от настроек;
+- отсутствие дублей SQL-строк и ограниченного объёма результата при нескольких `to-many` associations.
+
+```java
+public interface OrderRepository extends JpaRepository<Order, Long> {
+    @EntityGraph(attributePaths = "items")
+    List<Order> findAllByStatus(OrderStatus status);
+}
+```
+
+Если нужен **контроль формы запроса**, рассмотреть `JOIN FETCH` (с оговорками про pagination), DTO projection, batch fetching (`@BatchSize` или `hibernate.default_batch_fetch_size`), двухшаговую загрузку ID страницы и associations. Не выставлять `FetchType.EAGER` повсюду ради избежания `LazyInitializationException`.
+
 ## JPA и Hibernate
 JPA представляет собой спецификацию. Hibernate представляет собой реализацию JPA. Spring Data JPA представляет собой Spring слой поверх JPA.
 
@@ -504,6 +524,23 @@ for(PostComment comment : comments) {
 }
 ```
 
+### equals/hashCode для JPA Entity
+
+У Entity есть две разные концепции: **identity** (это одна и та же бизнес-сущность/строка БД) и **state equality** (совпадают все значения полей). Это не одно и то же.
+
+**Проблема с Lombok `@Data`:** он генерирует `equals/hashCode` по полям класса по умолчанию. Если в них попали mutable поля (`name`, `status`) или lazy associations, можно получить:
+1. Изменение `hashCode()` после добавления entity в `HashSet` / использования ключом `HashMap`;
+2. Lazy loading или дополнительные SQL-запросы во время `equals/hashCode`;
+3. Рекурсию через двунаправленные связи (`User -> Orders -> User`) вплоть до `StackOverflowError`;
+4. Нюансы сравнения Hibernate proxies;
+5. С `@GeneratedValue` — изменение ID после `persist`, из-за чего hash-based коллекция может перестать находить объект.
+
+Поэтому не стоит бездумно использовать `@Data` на JPA Entity. Лучше явно определить семантику равенства и учитывать lifecycle entity. Если есть **стабильный immutable business key**, его можно использовать для equals/hashCode. Если сравниваем по generated ID — нужна отдельная аккуратная реализация, сохраняющая hash стабильно до/после persist и учитывающая proxies; простой Lombok `@EqualsAndHashCode.Include` на nullable generated ID не является универсальным решением. Подробнее про `@Version` см. раздел «Optimistic locking» ниже в этом файле.
+
+**Обнаружение конкурентных изменений.** Сравнение `equals()` по всем полям для этого ненадёжно: это сравнение локальных состояний, а не контроль конкурентных изменений. Для optimistic locking используют `@Version`: Hibernate проверяет версию при обновлении и обнаруживает конфликт с другой транзакцией.
+
+**Практический вывод:** `equals/hashCode` решает семантику equality, `@Version` — конфликт concurrent updates, а DTO/snapshot comparison — сравнение содержимого. Это разные задачи, их не стоит смешивать.
+
 ## Transactional
 Spring ищет бин `TransactionManager`. Если он есть — подключает автоматически. Если нет — нужно указать явно через `transactionManager` атрибут.
 
@@ -513,6 +550,47 @@ Spring ищет бин `TransactionManager`. Если он есть — подк
 3. В классическом proxy based подходе особенно надёжно рассчитывать на public методы Spring бина.
 
 Именно из-за этого иногда используют self-injection, вынос транзакционного метода в отдельный бин или получают текущий proxy явным образом.
+
+### `@Async` + `@Transactional`: где заканчивается транзакция
+Для типичного Spring MVC + JDBC/JPA используется `PlatformTransactionManager`: transaction resources и synchronization context привязываются к текущему Java thread через `ThreadLocal` (`TransactionSynchronizationManager`). Другой поток **не наследует** открытую транзакцию автоматически.
+
+```java
+@Service
+class OrderService {
+    @Transactional
+    public void createOrder() {
+        orderRepository.save(new Order());
+        notificationService.sendAsync();
+        throw new RuntimeException("fail");
+    }
+}
+
+@Service
+class NotificationService {
+    @Async
+    @Transactional
+    public void sendAsync() {
+        notificationRepository.save(new Notification());
+    }
+}
+```
+
+При включённом `@EnableAsync`, вызове через Spring proxy и обычном порядке advisors задача выполняется через `TaskExecutor` в другом потоке. Для `sendAsync()` откроется **своя транзакция**, а не продолжение транзакции `createOrder()`:
+
+```text
+HTTP thread:  Transaction A → INSERT Order → RuntimeException → ROLLBACK
+Worker thread: Transaction B → INSERT Notification → COMMIT (если успешно)
+```
+
+**Order откатится, Notification может сохраниться.** Кто завершится раньше, не гарантируется. Например, async-задача может ещё не стартовать, когда внешняя транзакция уже откатится. А если async-код читает незакоммиченный Order, он не обязан его видеть; вставка записи с FK на такой Order может завершиться ошибкой нарушения внешнего ключа (в PostgreSQL) или ожиданием блокировки (в ряде других СУБД).
+
+**Порядок interceptors:** по умолчанию Spring `AsyncAnnotationBeanPostProcessor` старается разместить async advisor перед существующими, чтобы переключиться на executor как можно раньше, а уже там выполнить транзакционный advice. Но при кастомной конфигурации order/proxies поведение надо проверять; сами `@Async` и `@Transactional` **не обеспечивают совместный commit**. Транзакция, открытая в вызывающем потоке вокруг отправки задачи, не переносится вместе с runnable в worker.
+
+**Ошибки:** exception из `@Async void` нельзя поймать обычным `try/catch` вокруг вызова. Для него используют `AsyncUncaughtExceptionHandler`; для наблюдаемого результата и ошибок — `CompletableFuture`. Отдельно проверять rejection/task executor saturation, retries и дублирование отправки уведомлений.
+
+**Как делать безопаснее:** если действие должно стартовать только после commit, возможен `@TransactionalEventListener(phase = AFTER_COMMIT)`, но он сам по себе не гарантирует надёжную внешнюю доставку при crash. Для reliable messaging и интеграции с брокером часто применяют **Transactional Outbox** + retry/idempotency.
+
+**Практический вывод:** одна annotation над методом не создаёт общий transaction context между потоками. Сначала выясняем execution thread и proxy/advisor chain, затем — transaction boundary, ошибки и гарантию доставки.
 
 ### Атрибуты
 - **`propagation`** — поведение при наличии/отсутствии активной транзакции:
@@ -529,7 +607,7 @@ Spring ищет бин `TransactionManager`. Если он есть — подк
 - **`isolation`** (default: DEFAULT) — уровень изоляции: `DEFAULT`, `READ_UNCOMMITTED`, `READ_COMMITTED`, `REPEATABLE_READ`, `SERIALIZABLE`.
 - **`timeout`** (default: -1, т.е. нет лимита) — таймаут транзакции в секундах. По истечении — rollback;
 - **`readOnly`** (default: false) — подсказка провайдеру что транзакция только читает данные;
-- **`rollbackFor`** (default: `{}`) — типы исключений на которые делать rollback (дополнительно к RuntimeException);
+- **`rollbackFor`** (default: `{}`) — типы исключений на которые делать rollback (дополнительно к умолчанию: `RuntimeException` и `Error`);
 - **`rollbackForClassName`** (default: `String[]`) — то же самое, но через имя класса строкой;
 - **`noRollbackFor`** (default: `Class[]`) — типы исключений на которые НЕ делать rollback;
 - **`noRollbackForClassName`** (default: `String[]`) — то же самое, но через имя класса строкой;
@@ -551,6 +629,39 @@ Spring ищет бин `TransactionManager`. Если он есть — подк
 )
 public void processOrder(Order order) throws IOException { ... }
 ```
+
+### Rollback по умолчанию: checked vs unchecked exceptions
+
+При использовании Spring `@Transactional` через Spring proxy и отсутствии специальных rollback rules:
+
+| Что покинуло transactional method | Поведение по умолчанию |
+| --- | --- |
+| `RuntimeException` (unchecked) | Rollback |
+| `Error` | Rollback |
+| `IOException` или другая checked `Exception` | Commit, **если транзакция не помечена rollback-only** |
+| Исключение поймано и не вышло из transactional method | Обычно метод завершается нормально; по одному лишь факту catch Spring не обязан делать rollback (но участвующая транзакция с propagation REQUIRED могла уже пометить её rollback-only; тогда внешний commit завершится `UnexpectedRollbackException`) |
+
+```java
+@Transactional
+public void createOrder() throws IOException {
+    orderRepository.save(new Order());
+    throw new IOException("External service failed");
+}
+// В типичной настройке БД изменения будут COMMIT, несмотря на исключение наружу.
+
+@Transactional(rollbackFor = IOException.class)
+public void createOrderWithRollback() throws IOException {
+    orderRepository.save(new Order());
+    throw new IOException("External service failed");
+}
+// IOException теперь вызывает ROLLBACK.
+```
+
+`rollbackFor = Exception.class` — откатывать также при checked exceptions; `noRollbackFor` — явно исключить тип из правил rollback. Правила по конкретным типам предпочтительнее строковых шаблонов `rollbackForClassName`.
+
+**Версионная оговорка (Spring Framework 6.2+):** `@EnableTransactionManagement(rollbackOn = RollbackOn.ALL_EXCEPTIONS)` позволяет глобально выбрать rollback для checked exceptions. Без изменения политики стандартное поведение остаётся rollback на unchecked и `Error`.
+
+**Production-смысл:** переводить каждое checked исключение в `RuntimeException` только ради rollback — не универсальная архитектурная рекомендация. Решать по контракту API и бизнес-семантике ошибки; сохранять cause, определять retryability и следить, что исключение не теряется при catch. При ошибке внешнего HTTP-вызова rollback PostgreSQL не отменяет внешние side effects.
 
 ### Spring vs Jakarta версия
 В проекте могут быть два разных `@Transactional` (IntelliJ иногда предлагает Jakarta-версию):
@@ -624,6 +735,8 @@ import jakarta.transaction.Transactional;
 | REPEATABLE_READ | [НЕТ] | [НЕТ] | возможен | средняя |
 | SERIALIZABLE | [НЕТ] | [НЕТ] | [НЕТ] | низкая |
 
+**Примечание к строке `REPEATABLE_READ`:** в PostgreSQL `REPEATABLE_READ` не допускает phantom read (snapshot isolation); `SERIALIZABLE` в PostgreSQL реализован через SSI (предикатные блокировки без блокировки читателей), а не через «максимальные блокировки». Подробности: PostgreSQL.md, разделы 5.1.1–5.1.4, и сводная таблица в Database-Systems.md («Сводная таблица: уровни изоляции и аномалии (PostgreSQL)»).
+
 ### Что еще?
 1. `@Transactional` может быть, как на классе, так и на методе: на классе применяется ко всем public методам.
 2. `readOnly = true` помечает транзакцию как предназначенную для чтения. Это **подсказка инфраструктуре**, а не строгий запрет на запись:
@@ -694,6 +807,47 @@ public void send(Order order) {
     notificationRepository.save(order);
 }
 ```
+
+#### `REQUIRES_NEW`: отдельная транзакция ≠ новый поток
+
+```java
+@Transactional
+public void outer() {
+    saveOrder();
+    auditService.saveAudit(); // @Transactional(REQUIRES_NEW)
+}
+```
+
+При обычном Spring JDBC/JPA вызове через proxy:
+1. `outer()` уже держит JDBC connection и имеет незавершённую физическую транзакцию A;
+2. При входе в `REQUIRES_NEW` транзакция A **приостанавливается**, но её connection обычно остаётся занятым; в этом **же Java thread** Spring берёт **второе** connection для транзакции B;
+3. После commit/rollback B второе connection возвращается в pool, A возобновляется на своём connection.
+
+**Connection pool starvation:** допустим, `maximumPoolSize=10`, десять HTTP-запросов держат по одному connection во внешних транзакциях и одновременно входят в `REQUIRES_NEW`. Для B нужны ещё соединения, но свободных нет, а внешние вызовы не могут завершиться, пока не закончится B. Получаем ожидание и затем `connectionTimeout`/5xx. Пул размером на одно соединение больше числа параллельных внешних транзакций лишь даёт минимальное условие прогресса, но не является production-sizing: высокая latency, очереди и конкуренция других пользователей пула остаются проблемой. Общее правило избегания такого deadlock: размер пула не меньше `Tn × (Cm − 1) + 1`, где `Tn` число потоков, `Cm` максимальное число соединений на один поток.
+
+**PostgreSQL locks:** транзакция A сохраняет row locks. B не видит незакоммиченные изменения A и может ждать lock/FK-проверку, удерживаемую A. A при этом ожидает B на уровне Java. Цикл приложения может быть невидим механизму обнаружения deadlocks в PostgreSQL. Нужны `lock_timeout`, `statement_timeout`, transaction timeout, адекватный pool sizing и мониторинг.
+
+**HikariCP метрики:** `hikaricp.connections.active`, `.idle`, `.pending`, `.timeout`; плюс `pg_stat_activity` и thread dump.
+
+**Исключения и независимый rollback — разные механизмы:**
+
+```java
+@Transactional
+public void outer() {
+    saveOrder();
+    try {
+        innerService.run(); // REQUIRES_NEW выбрасывает RuntimeException
+    } catch (RuntimeException e) {
+        log.warn("inner failed", e);
+    }
+}
+```
+
+B откатится; A **может** закоммититься: `REQUIRES_NEW` не помечает физическую транзакцию A как rollback-only только из-за ошибки B. Но если исключение **не ловить** и оно выйдет из `outer()`, сработают rollback rules внешнего `@Transactional`, и A тоже откатится. `REQUIRES_NEW` не подавляет Java exceptions автоматически.
+
+**Для сравнения:** если `innerService.run()` использует `REQUIRED`, обе логические области работают с одной физической транзакцией. Если внутренняя область пометила её rollback-only, внешний `catch` не «отменяет» эту метку. На внешнем commit возможен `UnexpectedRollbackException`. Внутренний rollback обычно не означает немедленный физический rollback всей транзакции.
+
+**Практический вывод:** выбирая `REQUIRES_NEW`, всегда оценивать не только независимость commit, но и pool sizing, locks, duration, exception propagation и операционные метрики.
 
 #### Rollback: checked vs unchecked
 По умолчанию откат происходит **только на `RuntimeException` и `Error`**. На checked exceptions — коммит:
@@ -908,6 +1062,8 @@ public void createUser() {
 1. Запросы к БД без транзакции работают в режиме авто-коммита, сильно ее нагружая;
 2. Долгие соединения с БД опять же увеличивают нагрузку на нее и уменьшают пропускную способность.
 
+OSIV=true позволяет LAZY-загрузку во время сериализации/рендеринга, **но не означает одну DB transaction на весь HTTP-запрос**. Риски: скрытые SQL из view/Jackson, N+1, неожиданная нагрузка и сложнее контролируемые транзакционные границы. Выключение OSIV не означает «сделать все associations EAGER» — нужно проектировать явный read model/fetch plan.
+
 ## Hibernate Extended
 ### Жизненный цикл сущности
 Состояние | Что это такое | Пример
@@ -1071,6 +1227,63 @@ return order.getItems().size();
 Однако, обычно не рекомендуется следующее:
 - включать `FetchType.EAGER` для всех связей;
 - считать OSIV универсальным решением.
+
+При `spring.jpa.open-in-view=false` Hibernate Session/EntityManager не держится открытым специально до конца HTTP request. Если `@OneToMany(fetch = LAZY)` не инициализирована, а Jackson, JSP или шаблон попробует получить `order.getItems()` **после закрытия persistence context**, возникнет `LazyInitializationException`.
+
+**Важная ловушка:** `@Transactional` только на repository/service method сама по себе НЕ гарантирует, что LAZY-коллекция доступна при последующей JSON-сериализации: транзакция/контекст закончились при выходе из метода. Repository `findAll()` не обязан заранее загрузить `items`.
+
+Предпочтительный вариант для REST: **внутри сервисной транзакции загрузить необходимые associations и собрать DTO**, затем отдать DTO контроллеру:
+
+```java
+@Service
+@RequiredArgsConstructor
+class OrderService {
+    private final OrderRepository repository;
+
+    @Transactional(readOnly = true)
+    public List<OrderDto> findOrders() {
+        return repository.findAllWithItems().stream()
+            .map(o -> new OrderDto(o.getId(),
+                o.getItems().stream().map(OrderItemDto::from).toList()))
+            .toList();
+    }
+}
+```
+
+`findAllWithItems()` здесь условный repository method с явно выбранным fetch plan (`JOIN FETCH` / `@EntityGraph`, по потребности). Для больших наборов данных не забывать про paging и размер коллекций.
+
+### Entity → DTO в сервисном слое
+
+**Не возвращать JPA entity напрямую из REST Controller как стандартный read model.** Контроллеру отдавать DTO, собранный в service layer, пока открыта нужная транзакция / persistence context. Маппер может быть ручным, MapStruct или другим — принцип важнее библиотеки.
+
+```java
+@Service
+@RequiredArgsConstructor
+class OrderService {
+    private final OrderRepository repository;
+    private final OrderMapper orderMapper; // например, MapStruct
+
+    @Transactional(readOnly = true)
+    public List<OrderDto> getOrders() {
+        return repository.findAllWithItems().stream()
+            .map(orderMapper::toDto) // тут допустим доступ к LAZY-полям
+            .toList();
+    }
+}
+
+@RestController
+@RequiredArgsConstructor
+class OrderController {
+    private final OrderService service;
+
+    @GetMapping("/orders")
+    public List<OrderDto> getOrders() {
+        return service.getOrders(); // Jackson сериализует DTO, не entity
+    }
+}
+```
+
+**Ключевой нюанс:** само наличие MapStruct/mapper **не решает** `LazyInitializationException` или N+1, если mapper вызван уже после закрытия Session либо если каждая association загружается отдельным SQL. Нужно *вместе* выбрать подходящий fetch plan / DTO projection, провести mapping внутри сервисной транзакции и контролировать количество SQL. `@Transactional` на сервисе не продлевает транзакцию до JSON-сериализации в контроллере. Для pageable list особенно внимательно выбирать fetch plan, чтобы `JOIN FETCH` коллекции не породил in-memory pagination.
 
 ## Использование `EAGER` 
 По умолчанию связи рекомендуется держать `LAZY`, а форму выборки задавать запросом.

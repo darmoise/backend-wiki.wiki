@@ -13,6 +13,30 @@
 
 Практический признак утечки состоит не в самом факте большого heap, а в том, что объем живых объектов после Full GC или старших сборок продолжает расти и не возвращается к стабильному уровню.
 
+## RSS / PSS / JVM Heap / Container Memory
+
+**RSS (Resident Set Size)**: сколько страниц памяти конкретного процесса сейчас резидентны в физической RAM. Это **не размер Java Heap** и **не вся память контейнера**. В RSS входят резидентные страницы heap, off-heap/native allocations, загруженные shared libraries и memory mappings. Общие страницы могут попасть в RSS нескольких процессов одновременно.
+
+**PSS (Proportional Set Size)**: как RSS, но shared memory распределяется между процессами пропорционально числу пользователей этих страниц. Если нужно оценить вклад одного процесса с учётом shared mappings, PSS часто полезнее RSS.
+
+**VmSize / VSZ**: виртуальное адресное пространство процесса, в том числе зарезервированное, но физически не занятое. Большой VmSize сам по себе не означает leak и не равен RSS.
+
+**Used Heap**: сколько памяти JVM считает занятой Java-объектами. **NMT** показывает отслеживаемые HotSpot native allocations (`reserved`/`committed`), но не является измерением RSS и не учитывает все сторонние allocations. **Container memory (`memory.current` для cgroup v2)** учитывает память на уровне cgroup: anonymous memory, file cache, tmpfs/shmem, kernel memory и процессы в этой cgroup. Нельзя приравнивать `used heap`, NMT, RSS и `memory.current`.
+
+```bash
+# Память Java PID
+cat /proc/<pid>/status | grep -E 'VmRSS|VmSize|RssAnon|RssFile|RssShmem'
+cat /proc/<pid>/smaps_rollup  # Rss / Pss / shared-private breakdown
+
+# Память cgroup v2
+cat /sys/fs/cgroup/memory.current
+cat /sys/fs/cgroup/memory.stat
+```
+
+**Production кейс:** heap после GC = 400 MB (стабилен), NMT = stable, RSS Java PID = 750 MB (стабилен), `memory.current` вырос с 900 MB до 1.9 GiB. **Сразу искать JNI leak ошибочно**: утечка внутри Java-процесса обычно проявилась бы в его RSS. Сначала разделить cgroup accounting и процессы, затем смотреть `memory.stat` (`anon`, `file`, `shmem`, `slab`), page cache, tmpfs и другие процессы. Рост `file` не всегда leak: часть page cache ядро может освободить. Если же **RSS Java PID растёт, а NMT стабилен**, тогда проверять buffer pools (прежде всего `mapped`), JNI/native libraries и allocator fragmentation.
+
+Подробный порядок расследования: раздел «Почему Native Memory Tracking может не показывать утечку» ниже и сценарий «JVM OOMKilled в Kubernetes при свободном Heap» в `Production-Incident-Troubleshooting.md`.
+
 ## Что смотреть до heap dump
 Heap dump не всегда нужен первым шагом, иногда достаточно быстро понять направление проблемы по метрикам и срезам работающего процесса.
 
@@ -240,9 +264,109 @@ jcmd <pid> GC.class_histogram > hist-3.txt
    2. `Class` связан с Metaspace и class metadata;
    3. `Thread` показывает память под thread stacks;
    4. `Code` связан с JIT code cache;
-   5. `Internal` и другие разделы могут расти из-за внутренних структур JVM или native библиотек.
+   5. `Internal`, `Other` (в JDK 11+ сюда попадают direct buffers через `Unsafe.allocateMemory`) и другие разделы могут расти из-за внутренних структур JVM или native библиотек.
    
    Практический вывод: если ошибка связана с `Direct buffer memory`, `Metaspace` или `unable to create new native thread`, одного heap dump может быть недостаточно. Нужно смотреть native memory и лимиты процесса.
+
+### Почему Native Memory Tracking может не показывать утечку
+
+**Ключевой момент: `NMT summary.diff не растёт` НЕ означает `Native Memory не растёт`.**
+
+Native Memory Tracking (NMT) представляет собой механизм HotSpot, отслеживающий определённые внутренние allocations самой JVM. Это **не универсальный профилировщик всего процесса** и не полноценный счётчик RSS. NMT не обязан учитывать allocations сторонних native libraries, JNI-кода и некоторые allocations библиотек JDK. Выделения через `Unsafe.allocateMemory`, включая `ByteBuffer.allocateDirect()`, в JDK 11+ видны в категории `Other` (в JDK 8 в `Internal`); не видны `malloc` из JNI и сторонних библиотек, а также file-backed `mmap`.
+
+Например, Java-сервис вызывает C/C++ библиотеку через JNI. Библиотека выделяет память через `malloc()`, но по ошибке не освобождает её. Возможный сценарий:
+
+1. Java Heap после GC держится около 400 MB;
+2. количество platform threads стабильно;
+3. `VM.native_memory summary.diff` почти не меняется;
+4. `VmRSS`/`Rss` Java-процесса растёт с 800 MB до 1.8 GB;
+5. контейнер достигает memory limit и получает `OOMKilled`.
+
+Это **не противоречие**. Источник роста может находиться за пределами покрытия NMT. Кроме того, `reserved`/`committed` в NMT не равны resident memory (RSS), а `committed` NMT включает в том числе память Java Heap, учтённую JVM.
+
+#### Как смотреть реальную память: три разных уровня
+
+**1. Container / cgroup memory.** Отвечает на вопрос: сколько памяти учитывается в лимите контейнера. Для cgroup v2:
+
+```bash
+cat /sys/fs/cgroup/memory.current
+cat /sys/fs/cgroup/memory.max
+cat /sys/fs/cgroup/memory.events
+cat /sys/fs/cgroup/memory.stat | grep -E '^(anon|file|shmem|kernel|slab|sock) '
+```
+
+- `memory.current`: текущее потребление памяти cgroup;
+- `memory.max`: лимит;
+- `memory.events`: в том числе счётчики `oom` и `oom_kill`;
+- `memory.stat anon`: anonymous memory, куда может попадать память Java Heap и native malloc;
+- `memory.stat file`: file cache, в том числе tmpfs/shared memory;
+- `memory.stat slab`, `sock`, `kernel`: другие категории памяти, учитываемые cgroup (ключ `kernel` присутствует не во всех версиях ядра, на старых ядрах его нет).
+
+Важно: `shmem` является детализацией/подмножеством некоторых счётчиков, а не независимым слагаемым к `file`; **нельзя просто сложить все поля `memory.stat`**. Для cgroup v1 пути и названия файлов другие.
+
+В Kubernetes сначала проверяем конкретный контейнер, а не весь Pod:
+
+```bash
+kubectl describe pod <pod> -n <namespace>
+kubectl top pod <pod> -n <namespace> --containers
+kubectl logs <pod> -n <namespace> -c <container> --previous
+```
+
+`kubectl top` полезен для тренда, но его memory metric не равна буквально RSS Java-процесса. Sidecar обычно находится в отдельном контейнере, а дополнительный процесс может работать и внутри того же контейнера.
+
+**2. Process RSS/PSS.** Отвечает на вопрос: растёт ли реально resident memory самого Java-процесса (а не только cgroup/page cache).
+
+```bash
+PID=<java-pid>
+ps -p "$PID" -o pid,comm,rss,vsz
+cat /proc/$PID/status | grep -E 'VmRSS|VmSize|RssAnon|RssFile|RssShmem'
+cat /proc/$PID/smaps_rollup | grep -E '^(Rss|Pss|Private_Clean|Private_Dirty|Shared_Clean|Shared_Dirty):'
+pmap -x "$PID" | tail -n 5
+```
+
+- **RSS** (resident memory процесса): включает shared pages, поэтому RSS разных процессов нельзя просто складывать без двойного счёта;
+- **PSS** (proportional set size): shared pages распределяются между процессами;
+- **Private_Dirty / Private_Clean**: помогают увидеть приватную память процесса;
+- **VIRT/VmSize**: размер виртуального адресного пространства, не означает, что столько физической RAM занято.
+
+`/proc/<pid>/smaps_rollup` даёт суммарную картину, а `/proc/<pid>/smaps` и `pmap -x` дают детализацию по mappings. По одному имени mapping нельзя всегда точно определить Java Heap, direct buffers или конкретную native library. Некоторые команды требуют доступа к `/proc` и прав на чтение чужого процесса.
+
+**3. JVM-level memory.** Отвечает на вопрос: что JVM видит со своей стороны.
+
+```bash
+# NMT нужно включить при старте: -XX:NativeMemoryTracking=summary
+jcmd <pid> VM.native_memory summary scale=MB
+jcmd <pid> VM.native_memory baseline
+# Повторить через некоторое время:
+jcmd <pid> VM.native_memory summary.diff scale=MB
+
+# Дополнительная проверка конфигурации JVM:
+jcmd <pid> VM.flags
+jcmd <pid> VM.command_line
+```
+
+Параллельно смотрим `jvm.memory.used` по heap/non-heap, количество threads, class loading, Direct Buffer Pool metrics (`BufferPoolMXBean`) и, при использовании Netty, allocator metrics.
+
+#### Как читать комбинации метрик
+
+| Что растёт | NMT | Вероятное направление |
+|---|---|---|
+| `memory.current` растёт, а RSS Java-процесса стабилен | любой | page cache/tmpfs/kernel memory либо другой процесс; смотрим `memory.stat` |
+| RSS Java-процесса растёт, Heap растёт | любой | Java heap leak, unbounded cache, queue; GC logs/heap dump |
+| RSS Java-процесса растёт, Heap стабилен, NMT растёт | растёт | JVM-tracked native memory: Class/Thread/Code/GC/Internal и другие категории, в т.ч. категория `Other` (direct buffers) |
+| RSS Java-процесса растёт, Heap стабилен, NMT стабилен | стабилен | JNI/third-party native allocations, `mmap`-файлы (пул `mapped`), JDK allocations вне NMT, allocator retention/fragmentation; уточняем пул `mapped`, native profiling и (если NMT показывает `Other` без роста) исключаем `allocateDirect`-буферы |
+| RSS и NMT стабильны, `memory.current` растёт | стабилен | проблема может быть вовсе не в Java-процессе; cgroup file/cache/kernel или другой процесс |
+
+**Самое важное:** NMT помогает объяснить часть памяти, но **не измеряет «реальную native memory целиком»**. Для этого нет одной универсальной Java-команды. Нужны ОС-метрики процесса, cgroup memory accounting и инструменты библиотеки, которая делает allocation.
+
+#### Если RSS растёт, а NMT стабилен: что дальше
+
+1. Проверить, что растёт именно Java PID, а не page cache или другой процесс (`memory.current` vs RSS/PSS, `memory.stat`);
+2. Посмотреть Buffer Pools (`BufferPoolMXBean`), прежде всего пул `mapped` (`MappedByteBuffer`, file-backed `mmap`: NMT его не видит), затем пул `direct`. Обычные direct buffers (`ByteBuffer.allocateDirect()`) резервируются через `Bits.reserveMemory` и `Unsafe.allocateMemory`: они считаются пулом `direct` и видны в NMT (категория `Other`, JDK 11+), поэтому при стабильной категории `Other` в NMT рост пула `direct` для `allocateDirect` невозможен. Обратный случай реален: direct-память Netty в режиме `noCleaner` растит `Other` в NMT без роста пула `direct`. Память, выделенная native-библиотеками в обход `Unsafe.allocateMemory` (в т.ч. обёрнутая через JNI `NewDirectByteBuffer`), не видна ни в NMT, ни в пуле `direct`: её ищут средствами ОС и native profiling. Рост метрик пулов повод искать соответствующие буферы, но они не охватывают любую native allocation;
+3. Если используется Netty: смотреть `usedDirectMemory`, pooled allocator metrics, утечки `ByteBuf`, корректность `release()`; сравнить `active allocations` и pool retention;
+4. Сопоставить рост с библиотеками и нагрузкой: JNI, compression, TLS/native SSL, image processing, mmap, RocksDB и другие native components;
+5. При необходимости исследовать native allocations средствами ОС/аллокатора: `/proc/<pid>/smaps`, `pmap`, `heaptrack`, `jemalloc` profiling, `perf`/eBPF-based allocation tracing. Эти инструменты могут иметь overhead, требовать root/capabilities или пересборки приложения. Сначала воспроизводить на staging; на production собирать данные осторожно;
+6. Проверить не только **leak**, но и allocator retention/fragmentation: память могла быть освобождена библиотекой логически, но allocator ещё не вернул страницы ОС, поэтому RSS остаётся высоким.
 
 ## Heap dump
 `heap dump` представляет собой снимок Java heap в конкретный момент времени, в нем есть объекты, классы, поля и ссылки между объектами, нужен, чтобы понять не только какие объекты занимают память, но и почему они остаются достижимыми для GC.
@@ -612,33 +736,46 @@ GC Root
 
 При росте Metaspace после redeploy нужно искать, кто удерживает старый `ClassLoader`.
 
+Кеш вида `WeakHashMap<String, Class<?>>` не лечит утечку: weak-ключ не ослабляет значение `Class<?>`, которое удерживает ClassLoader; см. Java-Core.md, раздел WeakHashMap.
+
 ### Direct memory leak
-Direct memory находится вне Java heap, heap dump может показать Java-обертки вроде `DirectByteBuffer`, но не показывает весь native memory как обычные Java-объекты.
+Direct memory находится вне Java Heap, но сам `DirectByteBuffer` представляет собой Java-объект в Heap, содержащий информацию о native allocation. Поэтому heap dump/class histogram могут показать wrapper'ы и ссылки, но не дают полного размера нативной памяти за ними.
 
-**_Симптом:_**
-```text
-java.lang.OutOfMemoryError: Direct buffer memory
-```
+**_Симптомы:_**
+- Java `OutOfMemoryError: Cannot reserve ... bytes of direct buffer memory` (в JDK 13+; в более старых JDK сообщение `OutOfMemoryError: Direct buffer memory`);
+- растёт память контейнера при стабильном Java Heap;
+- при работе с Netty растёт использование pooled direct buffers либо число неосвобождённых `ByteBuf`.
 
-Для диагностики включают Native Memory Tracking:
+Для JVM-tracked native memory можно включить NMT при старте:
+
 ```bash
-java \
-  -XX:NativeMemoryTracking=summary \
-  -XX:MaxDirectMemorySize=256m \
-  -jar app.jar
-```
-
-Проверка работающего процесса:
-```bash
+java -XX:NativeMemoryTracking=summary -XX:MaxDirectMemorySize=256m -jar app.jar
 jcmd <pid> VM.native_memory summary scale=MB
 ```
 
-Дополнительно можно посмотреть наличие direct buffer объектов:
+В JDK 11+ NMT показывает выделения через `Unsafe.allocateMemory`, в том числе direct buffers, в категории `Other`, но **не является универсальным счётчиком native allocations**: `malloc` из JNI и сторонних библиотек, а также file-backed `mmap` он не учитывает. Для standard direct buffer pool используем `BufferPoolMXBean`:
+
+```java
+import java.lang.management.BufferPoolMXBean;
+import java.lang.management.ManagementFactory;
+
+for (BufferPoolMXBean pool : ManagementFactory.getPlatformMXBeans(BufferPoolMXBean.class)) {
+    System.out.printf("%s: count=%d, capacity=%d, memoryUsed=%d%n",
+        pool.getName(), pool.getCount(), pool.getTotalCapacity(), pool.getMemoryUsed());
+}
+```
+
+`memoryUsed` и `totalCapacity` являются оценками, а не размером всей native memory процесса. Netty pooled allocations также требуют собственных метрик allocator'а.
+
+Дополнительно смотрим Java wrapper'ы:
+
 ```bash
 jcmd <pid> GC.class_histogram | grep -E 'DirectByteBuffer|ByteBuffer'
 ```
 
-Важно понимать, что для direct memory heap dump не является главным инструментом: основной инструмент здесь NMT, лимиты direct memory, проверка пулов буферов и мест, где используются `ByteBuffer.allocateDirect()`, Netty или native libraries.
+**Ограничение:** histogram показывает количество и heap shallow size Java-объектов, не размер native blocks, которыми они владеют. Сбор histogram может вызвать safepoint/GC и повлиять на latency; в production запускать осознанно.
+
+Если direct pool растёт, ищем место выделения, ссылки, удерживающие wrapper'ы, и lifecycle буферов. Если растёт RSS, но direct pool и NMT стабильны, проверяем JNI/third-party native allocations или allocator retention, а не делаем вывод «native leak нет».
 
 ## Типичные OutOfMemoryError
 | Ошибка | Частая причина | Что смотреть |
@@ -646,7 +783,7 @@ jcmd <pid> GC.class_histogram | grep -E 'DirectByteBuffer|ByteBuffer'
 | `Java heap space` | heap заполнен живыми объектами или есть on-heap leak | heap dump, MAT, Dominator Tree |
 | `GC overhead limit exceeded` | GC почти не освобождает память | GC logs, heap dump, live set |
 | `Metaspace` | много классов или `ClassLoader` leak | NMT, class loading, MAT |
-| `Direct buffer memory` | исчерпана direct memory | NMT, direct buffers, Netty pools |
+| `Direct buffer memory` | исчерпана direct memory | MaxDirectMemorySize, BufferPoolMXBean, Netty allocator metrics, NMT (категория Other) как дополнительный источник |
 | `unable to create new native thread` | слишком много потоков или лимиты ОС | thread dump, `ulimit`, `-Xss`, лимиты контейнера |
 
 
@@ -656,7 +793,7 @@ jcmd <pid> GC.class_histogram | grep -E 'DirectByteBuffer|ByteBuffer'
 2. java.lang.OutOfMemoryError: GC overhead limit exceeded
    Обычно означает, что JVM тратит слишком много времени на GC и почти не освобождает память. Нужно смотреть GC logs и heap dump.
 3. java.lang.OutOfMemoryError: Direct buffer memory
-   Обычно означает, что исчерпан лимит direct memory. Нужно смотреть `-XX:MaxDirectMemorySize`, Native Memory Tracking и использование direct buffers.
+   Обычно означает, что исчерпан лимит direct memory. Нужно смотреть `-XX:MaxDirectMemorySize`, `BufferPoolMXBean`, использование direct buffers и Netty allocator; NMT полезен как дополнительный источник.
 4. java.lang.OutOfMemoryError: unable to create new native thread
    Обычно означает, что процесс или ОС больше не может создать поток. Причина может быть в большом количестве потоков, лимитах контейнера, `ulimit` или слишком большом `-Xss`.
 

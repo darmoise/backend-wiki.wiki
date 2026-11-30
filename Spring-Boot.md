@@ -101,6 +101,8 @@ Spring Boot позволяет запускать приложение как с
 
 Это удобно, так как приложение не зависит от внешнего application server и проще деплоится.
 
+Для обработки запросов на virtual threads (Spring Boot 3.2+, Java 21+): `spring.threads.virtual.enabled=true`; подробности и ограничения см. в Java-(Asynchronous-Programming).md, раздел Virtual Threads.
+
 # Жизненный цикл context
 1. Парсирование конфигурации (XML, JavaConfig и тд). После парсирования конфигурации создается BeanDefinition - мета информация, описывающая будущий бин;
 2. Настройка уже созданных BeanDefinition - на этом этапе мы можем повлиять на то, какими будут наши бины еще до их создания;
@@ -317,8 +319,9 @@ public interface BeanPostProcessor {
 }
 ```
 Оба метода вызываются для каждого бина. На данном [эта](https://habr.com/ru/articles/720794/)пе экземпляр бина уже создан и идет его донастройка, соответственно:
-1. Оба метода в итоге должны вернуть бин. Если в методе вы вернете null, то при получении этого бина из контекста вы получите null, а поскольку через бинпостпроцессор проходят все бины, после поднятия контекста, при запросе любого бина вы будете получать фиг, в смысле null.
-2. Если вы хотите сделать прокси над вашим объектом, то имейте ввиду, что это принято делать после вызова init метода, иначе говоря это нужно делать в методе postProcessAfterInitialization.
+1. Оба метода в итоге должны вернуть бин (обычно исходный bean или proxy).
+   **Если какой-то BeanPostProcessor возвращает `null`, это НЕ означает, что из контекста начнут возвращаться null для всех бинов.** В стандартном Spring lifecycle цепочка post-processors для текущего этапа на этом прервётся, а контейнер продолжит с последним ненулевым объектом. Это видно в `AbstractAutowireCapableBeanFactory.applyBeanPostProcessorsBeforeInitialization/AfterInitialization`. Возвращать `null` всё равно не надо: можно случайно пропустить важные post-processors для конкретного bean;
+2. Если вы хотите сделать прокси над вашим объектом, то это принято делать после вызова init метода, иначе говоря в методе `postProcessAfterInitialization`. При обычной proxy-based AOP обработке итоговый proxy часто появляется именно на этом этапе, то есть **после `@PostConstruct`**. Это имеет значение для транзакций в init методах.
 
 ![Процесс донастройки бина](https://habrastorage.org/r/w1560/getpro/habr/post_images/6b1/89c/2a3/6b189c2a39bff01734928d4d408e57de.png)
 
@@ -399,6 +402,26 @@ Spring может создавать прокси двумя основными 
 2. CGLIB proxy (создаётся наследник класса, используется когда нужно проксировать класс без интерфейса или когда это явно выбрано).
 
 Ограничения состоят в том, что `final` класс нельзя проксировать через наследование, а `final` метод нельзя переопределить в прокси-наследнике. Поэтому такие методы не подходят для типичного CGLIB interception.
+
+### `final` метод: JDK dynamic proxy vs CGLIB
+
+```java
+public interface PaymentOperations { void pay(); }
+
+@Service
+public class PaymentService implements PaymentOperations {
+    @Override
+    @Transactional
+    public final void pay() { /* ... */ }
+}
+```
+
+- **JDK dynamic proxy** перехватывает вызов через `PaymentOperations` и может обернуть транзакцией даже `final` метод реализации. Он **не наследуется** от `PaymentService`.
+- **CGLIB (class-based proxy)** создаёт subclass `PaymentService`. `final pay()` нельзя override, поэтому обычный Spring AOP advice, включая `@Transactional`, на этот метод не сработает.
+- `final class` нельзя проксировать через CGLIB, но можно использовать JDK proxy, если он реализует нужный интерфейс.
+- При CGLIB вызов `final` метода идёт в сам proxy-объект, а не в target: его поля не инициализированы, поэтому помимо пропуска advice возможен `NullPointerException`.
+
+**Важно:** Spring Framework и Spring Boot могут иметь разные настройки proxying. Для Spring Boot обычно `spring.aop.proxy-target-class=true` по умолчанию; при `false` разрешается JDK dynamic proxy для interface-based beans. На собеседовании сначала уточнять реальную конфигурацию.
 
 # Bean
 Bean представляет собой объект, жизненным циклом которого управляет Spring container.
@@ -939,6 +962,57 @@ public Object measureTime(ProceedingJoinPoint joinPoint) throws Throwable {
 
 Как мы видим, в `@Around` нужно вызывать `joinPoint.proceed()`: если не вызвать — оригинальный метод будет пропущен (так работает `@Transactional` под капотом).
 
+### Порядок нескольких аспектов: `@Order` и `@Around`
+Если на метод повешено несколько `@Around`, они работают как **вложенные вызовы**, а не как несколько независимых вызовов метода. `@Order(1)` имеет более высокий приоритет, чем `@Order(2)`; на входе первый аспект выполняется первым, на выходе — последним.
+
+```java
+@Aspect
+@Component
+@Order(1)
+class LoggingAspect {
+    @Around("execution(* PaymentService.pay(..))")
+    public Object log(ProceedingJoinPoint pjp) throws Throwable {
+        System.out.println("Logging BEFORE");
+        try {
+            return pjp.proceed();
+        } finally {
+            System.out.println("Logging AFTER");
+        }
+    }
+}
+
+@Aspect
+@Component
+@Order(2)
+class MetricsAspect {
+    @Around("execution(* PaymentService.pay(..))")
+    public Object metrics(ProceedingJoinPoint pjp) throws Throwable {
+        System.out.println("Metrics BEFORE");
+        try {
+            return pjp.proceed();
+        } finally {
+            System.out.println("Metrics AFTER");
+        }
+    }
+}
+```
+
+Для `pay()`, который выводит `PAYMENT`, результат:
+
+```text
+Logging BEFORE
+Metrics BEFORE
+PAYMENT
+Metrics AFTER
+Logging AFTER
+```
+
+Аналогия: `logging(() -> metrics(() -> pay()))`. На входе порядок прямой, на выходе обратный: по сути обычный call stack.
+
+**Production-нюанс:** расположение metrics-аспекта относительно `TransactionInterceptor` влияет на измеряемую latency. Если metrics advice находится снаружи транзакционного, он измеряет также время на begin/commit/rollback; если внутри — может не захватывать commit. Порядок транзакционного advisor можно конфигурировать, поэтому не стоит думать, что пользовательский `@Order` всегда даёт один и тот же результат без проверки реальной advisor chain. По умолчанию order транзакционного advisor равен `Ordered.LOWEST_PRECEDENCE` (настраивается через `@EnableTransactionManagement(order = …)`), поэтому аспекты с `@Order(1)` и `@Order(2)` обычно оборачивают транзакцию снаружи и включают в измерение время begin/commit.
+
+При комбинации `@Async` + `@Transactional` важно учитывать **границу потока** и **порядок advisors**. В типичном JDBC/JPA приложении транзакция привязана к текущему thread, а `@Async` переносит выполнение в `TaskExecutor` и не наследует транзакцию caller. Подробный пример — `Spring-Data.md`, раздел «`@Async` + `@Transactional`: где заканчивается транзакция».
+
 ### Кастомная аннотация + AOP
 Часто удобнее вешать аннотацию на нужный метод, а не описывать пакет в pointcut:
 
@@ -1181,6 +1255,21 @@ BeanPostProcessor работает с объектом bean-а.
 
 AOP в Spring концептуально ближе к `BeanPostProcessor`: Spring создает bean, понимает, что ему нужен advice, и возвращает proxy.
 
+### `@PostConstruct` + `@Transactional`: транзакция не гарантируется
+
+```java
+@Service
+class PaymentService {
+    @PostConstruct
+    void init() { initializePayments(); }
+
+    @Transactional
+    public void initializePayments() { /* SQL */ }
+}
+```
+
+Здесь работают сразу две причины. Во-первых, `this.initializePayments()` является self-invocation и обходит proxy. Во-вторых, `@PostConstruct` обрабатывается до завершения создания AOP proxy (proxy обычно появляется в `postProcessAfterInitialization`). **Нельзя рассчитывать на транзакцию метода `initializePayments()`**. Нужно вынести SQL в отдельный Spring bean и запускать его после инициализации контекста, например через `ApplicationRunner` или `ApplicationReadyEvent`. Отдельно продумать readiness/startup, идемпотентность запуска на нескольких репликах Kubernetes и миграции (для схемы лучше Flyway/Liquibase).
+
 ## `@Configuration` full mode и lite mode
 `@Configuration` в full mode проксируется через CGLIB. Это нужно, чтобы inter-bean method calls проходили через Spring context.
 
@@ -1279,6 +1368,22 @@ public class OrderService {
 ## Prototype внутри singleton
 Если prototype bean внедрен в singleton напрямую, он не будет новым на каждый вызов метода. Он создастся один раз при создании singleton-а.
 
+Наглядно: если у prototype-бина есть поле `final UUID id = UUID.randomUUID()` и он внедрён через конструктор в singleton `PaymentService`, то три вызова `process()` выведут один и тот же `id`. Prototype означает новый экземпляр при каждом обращении к контейнеру, а не при каждом вызове метода уже полученного объекта.
+
+```java
+@Component @Scope("prototype")
+class RequestProcessor { final UUID id = UUID.randomUUID(); }
+
+@Service
+@RequiredArgsConstructor
+class PaymentService {
+    private final RequestProcessor processor;
+    void process() { System.out.println(processor.id); }
+}
+```
+
+Тот же случай в общем виде:
+
 ```java
 @Service
 public class ReportService {
@@ -1306,6 +1411,8 @@ public class ReportService {
     }
 }
 ```
+
+Spring не вызывает destroy-callbacks (`@PreDestroy`) для выданных prototype-бинов, освобождение ресурсов нужно продумать отдельно.
 
 ## `@EventListener` и `@TransactionalEventListener`
 `@EventListener` обрабатывает событие как обычный application event. Если событие опубликовано внутри транзакционного метода, listener может выполниться до commit транзакции.
@@ -1337,6 +1444,33 @@ public class InvoiceTransactionalEventListener {
 Практический смысл: если нужно реагировать только на успешно сохраненное состояние, используют `AFTER_COMMIT`.
 
 Но это не замена outbox для надежной интеграции с Kafka или внешней системой. Если приложение упало после commit, но до отправки события во внешний broker, событие может потеряться. Для надежной публикации используют transactional outbox.
+
+### `BEFORE_COMMIT` vs `AFTER_COMMIT` и `REQUIRES_NEW`
+
+```java
+@TransactionalEventListener(phase = TransactionPhase.BEFORE_COMMIT)
+public void before(OrderCreatedEvent event) {
+    auditRepository.save(new AuditEvent());
+}
+```
+
+`BEFORE_COMMIT` вызывается во время commit processing, пока **исходная транзакция ещё активна**. Сам listener может не иметь `@Transactional`, но синхронно выполняется в transactional context. Если здесь вылетит `RuntimeException`, exception прервёт commit и исходная транзакция (`Order`) откатится. Отсутствие `@Transactional` на listener ≠ отсутствие текущей транзакции.
+
+```java
+@TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
+@Transactional(propagation = Propagation.REQUIRES_NEW)
+public void after(OrderCreatedEvent event) {
+    auditRepository.save(new AuditEvent());
+}
+```
+
+`AFTER_COMMIT`: исходный commit **уже выполнен**, но transactional resources ещё могут быть привязаны к потоку до cleanup. Поэтому код доступа к данным с `REQUIRED` «участвует» в уже завершённой транзакции: SQL может выполниться, но следующего commit не будет (поведение Spring до 6.1). Начиная с Spring Framework 6.1 `@Transactional` с `REQUIRED` на таком listener отклоняется при старте контекста. Для новой записи в БД нужна отдельная физическая транзакция: `@Transactional(propagation = REQUIRES_NEW)` (при вызове через Spring proxy). Это не обеспечивает reliable delivery: при crash между commit и обработкой in-memory listener событие потеряется. Если требуется гарантия отправки в Kafka, используют Transactional Outbox + worker/retry/idempotency. Самая частая ловушка: вызов репозитория (`REQUIRED` по умолчанию) внутри `AFTER_COMMIT` listener без `@Transactional` на самом listener тоже не будет закоммичен; проверка Spring 6.1 смотрит только на `@Transactional` listener-метода или его класса (`findMergedAnnotation`), а не на вызываемые внутри репозитории, поэтому ошибки при старте в этом случае нет.
+
+**Сравнение:**
+- `BEFORE_COMMIT` → можно откатить текущую транзакцию, если listener бросит ошибку.
+- `AFTER_COMMIT` → уже нельзя отменить исходный commit; для новых изменений нужна отдельная транзакция.
+
+**Нюанс:** sync/async event multicaster и реальный порядок обработки важно учитывать отдельно; здесь приведён обычный синхронный listener для Spring thread-bound транзакций.
 
 ## Circular dependency
 Циклическая зависимость вида:

@@ -143,6 +143,45 @@ Integer val = ref.get(stampHolder);           // получаем значени
 ref.compareAndSet(val, newVal, stampHolder[0], stampHolder[0] + 1); // CAS по значению И версии
 ```
 
+### compareAndSet(expected, update) и CAS-loop
+Операция на уровне CPU называется compare-and-swap (см. «CAS (Compare-And-Swap)» выше), а в Java API она представлена методом `compareAndSet` (Compare-And-Set), который возвращает `boolean`. Про ABA см. выше.
+
+```java
+AtomicInteger balance = new AtomicInteger(100);
+boolean ok = balance.compareAndSet(100, 70);   // true, balance=70
+boolean nope = balance.compareAndSet(100, 50); // false, balance остаётся 70
+```
+
+CAS атомарно сравнивает фактическое значение с `expected`: если они равны, значение заменяется на `update` и возвращается `true`; иначе значение не меняется и возвращается `false`. Значение `update` не обязано отличаться от текущего на единицу. Успех или неудача одного CAS представляет собой единую атомарную операцию (не отдельные наблюдаемые чтение и запись); реализация в JVM может использовать аппаратный compare-and-swap или эквивалентные механизмы.
+
+Для условного read-modify-write обычно нужен CAS-loop, потому что проигранный CAS может означать конкуренцию, а не провал бизнес-проверки:
+
+```java
+import java.util.concurrent.atomic.AtomicInteger;
+
+class Wallet {
+    private final AtomicInteger balance = new AtomicInteger(100);
+
+    boolean withdraw(int amount) {
+        if (amount <= 0) throw new IllegalArgumentException();
+        while (true) {
+            int current = balance.get();
+            if (current < amount) return false; // реальный недостаток средств
+            if (balance.compareAndSet(current, current - amount)) return true;
+            // состояние изменилось: повторить чтение и проверку условия
+        }
+    }
+}
+```
+
+Почему одноразовый CAS без цикла ошибочен как бизнес-API: при балансе 100 два потока вызывают `withdraw(30)`. Оба читают 100, поток A успешно выполняет `CAS(100, 70)`, а поток B получает `false` без повтора. Баланса хватало на оба списания, но B возвращает ложный отказ. С циклом B перечитает 70, выполнит `CAS(70, 40)` и вернёт `true`.
+
+Границы и нюансы:
+1. CAS-loop может многократно повторяться при contention: lock-free не означает wait-free для каждой операции, возможны задержки и голодание; для `AtomicInteger` есть высокоуровневые атомарные операции `incrementAndGet`, `getAndAdd`, `updateAndGet`;
+2. CAS сравнивает `expected` с фактическим значением; для ссылочных структур нужно помнить про ABA (версии или stamps помогают отличить состояние), но не следует сводить любой CAS над integer к ABA;
+3. `AtomicInteger`, монитор и `LongAdder` работают с памятью одной JVM; для нескольких pod нужна отдельная транзакционная или распределённая координация;
+4. `LongAdder` оптимизирован под счётчики с высокой конкуренцией, но `sum()` не является атомарным снимком относительно конкурентных обновлений, а последовательность `sum()`, проверка, `add(-x)` не заменяет условный CAS.
+
 ## Lock'и
 Интерфейс Lock является основой одноименного механизма синхронизации, альтернативного использованию synchronized. Основное концептуальное различие заключается в том, что при использовании synchronized монитор ассоциирован с разделяемым ресурсом (объектом, который будет изменяться или читаться), а Lock (лок) производит синхронизацию потоков на самом объекте лока.
 
@@ -168,6 +207,8 @@ ref.compareAndSet(val, newVal, stampHolder[0], stampHolder[0] + 1); // CAS по 
 1. await: поток ожидает, пока не будет выполнено некоторое условие и пока другой поток не вызовет методы signal/signalAll. Во многом аналогичен методу wait класса Object;
 2. signal: сигнализирует, что поток, у которого ранее был вызван метод await(), может продолжить работу. Применение аналогично использованию методу notify класса Object;
 3. signalAll: сигнализирует всем потокам, у которых ранее был вызван метод await(), что они могут продолжить работу. Аналогичен методу notifyAll() класса Object.
+
+Аналог wait/notify на уровне мониторов: см. раздел «wait(), notify() и notifyAll()» ниже.
 
 ### ReentrantLock
 Данный класс является, по сути, единственной полноценной реализацией интерфейса Lock в java.util.concurrent, не считая реализаций во вложенных классах. 
@@ -411,7 +452,8 @@ Account accountB = new Account(100);
 У `synchronized` всегда есть объект, монитор которого захватывается:
 1. `synchronized` у нестатического метода захватывает монитор текущего объекта `this`;
 2. `synchronized(obj) { ... }` захватывает монитор объекта `obj`;
-3. `synchronized` у статического метода захватывает монитор объекта класса, например `Account.class`.
+3. `synchronized` у статического метода захватывает монитор объекта класса, например `Account.class`;
+4. `synchronized (ClassName.class) { ... }` захватывает тот же монитор, что и `static synchronized` метод класса `ClassName`.
 
 **_Пример:_**
 ```java
@@ -552,10 +594,170 @@ class Service {
 
 Без повторного входа такой код приводил бы к самоблокировке. В Java этого не происходит, потому что монитор помнит владельца и счётчик повторных захватов. Монитор освобождается полностью только тогда, когда поток выйдет из всех вложенных `synchronized` участков по этому монитору.
 
+### synchronized и static-состояние: два экземпляра и общий счётчик
+Монитор зависит от формы `synchronized` (см. список форм выше), а не от того, что именно защищается. Ловушка: `synchronized` instance метод и общее `static` поле.
+
+```java
+class Counter {
+    private static int count = 0;
+
+    public synchronized void increment() { // монитор this, а не Counter.class
+        count++;
+    }
+
+    public static int getCount() { return count; }
+}
+
+Counter a = new Counter();
+Counter b = new Counter();
+// Поток A: a.increment() 1000 раз
+// Поток B: b.increment() 1000 раз
+// После join() обоих потоков: Counter.getCount()
+```
+
+Итог `2000` не гарантирован: `static count` один на класс, а `synchronized` instance метод захватывает разные мониторы `a` и `b`. Оба потока могут одновременно выполнять `read -> add -> write` одной переменной, из-за чего возникает Lost Update.
+
+Варианты исправления.
+
+Вариант A, один монитор на static состояние:
+
+```java
+class Counter {
+    private static int count = 0;
+
+    public static synchronized void increment() { count++; } // монитор Counter.class
+
+    public static synchronized int getCount() { return count; } // тот же монитор
+}
+```
+
+Вариант B, атомарное обновление без intrinsic monitor:
+
+```java
+class Counter {
+    private static final AtomicInteger count = new AtomicInteger();
+    public static void increment() { count.incrementAndGet(); }
+    public static int getCount() { return count.get(); }
+}
+```
+
+Три разные вещи, которые нельзя смешивать:
+1. `static` определяет, кому принадлежит поле (`count` одно на класс), а `synchronized` определяет, какой монитор блокируется; `synchronized` instance метод (`this`) и `static synchronized` метод (`Counter.class`) используют разные мониторы, и объявление поля `static` монитор instance метода не переключает;
+2. `synchronized` на одном и том же мониторе даёт и взаимное исключение, и видимость (правила happens-before: JVM → Java Memory Model → Happens before): выход из монитора (unlock) happens before последующий захват (lock) того же монитора. Поэтому `volatile` для такого поля не нужен, если все конкурентные записи и чтения синхронизированы через один монитор (или есть другие подходящие happens-before отношения);
+3. `volatile` не исправляет неправильный монитор: `static volatile int count; synchronized void increment() { count++; }` по-прежнему теряет инкременты на разных экземплярах, потому что `count++` представляет собой неатомарный read-modify-write, а `volatile` не обеспечивает взаимного исключения.
+
+Чтение после `join()` обоих рабочих потоков отдельной синхронизации не требует: завершение потока happens before возврата из `join()` (правило завершения потока в JMM). Но `join()` не исправляет Lost Update, уже случившиеся во время гонки на разных мониторах. Если другие потоки читают поле параллельно с инкрементами, чтение нужно синхронизировать тем же монитором или использовать `AtomicInteger`.
+
+Монитор `synchronized` reentrant (поток может повторно захватить уже удерживаемый им монитор) и освобождается при нормальном и при исключительном выходе из блока или метода.
+
 ### `synchronized` vs `volatile`
 `volatile` не блокирует потоки и не даёт взаимное исключение. Он гарантирует видимость изменений между потоками и ограничивает переупорядочивание операций вокруг чтения и записи volatile-переменной.
 
 Поэтому `volatile` подходит для простых флагов, например `stop = true`. `synchronized` нужен, когда требуется безопасно менять общее состояние в несколько шагов или защищать инвариант объекта.
+
+## wait(), notify() и notifyAll()
+### Модель
+1. `wait()`, `notify()`, `notifyAll()` представляют собой методы `java.lang.Object`, а не `Thread`;
+2. вызывающий поток должен владеть монитором того же объекта, на котором вызывает метод (например, `synchronized` instance метод и `this.wait()`), иначе будет `IllegalMonitorStateException`;
+3. `obj.wait()` атомарно отпускает монитор `obj` (включая все его reentrant захваты) и помещает поток в wait set (набор ожидающих потоков); состояние потока `WAITING` для обычного `wait()` и `TIMED_WAITING` для `wait` с timeout; другие захваченные мониторы `wait` не отпускает;
+4. `obj.notify()` выбирает одного произвольного ожидающего из wait set объекта `obj`, а `obj.notifyAll()` уведомляет всех; ни порядок выбора, ни fairness не гарантируются; это не передача CPU и не передача владения монитором;
+5. уведомлённый поток должен заново получить тот же монитор: если notifier ещё внутри `synchronized`, пробуждённый поток ждёт монитор (`BLOCKED`) и не продолжает выполнение после `wait` сразу;
+6. `wait()` может вернуться без ожидаемого уведомления (spurious wakeup, ложное пробуждение), а другие потоки могут изменить условие, пока разбуженный поток ждёт монитор; поэтому условие всегда проверяется в `while`, а не в `if`;
+7. прерывание (interrupt) во время ожидания приводит к `InterruptedException` после восстановления монитора; вызывающий код должен осмысленно обработать остановку или пробросить исключение (если пробросить нельзя, обычно восстанавливают флаг прерывания через `Thread.currentThread().interrupt()`); `wait()` без timeout не гарантирует пробуждения по времени, а `wait(long timeout)` имеет timeout, но после пробуждения всё равно нужен `while`;
+8. `notify()` до фактического `wait()` не запоминается как будущий сигнал: состояние задаёт условие (например, `message == null`), а уведомление только побуждает перепроверить его;
+9. `volatile` на полях, защищаемых монитором, не нужен, если все обращения к состоянию идут под одним монитором (см. раздел `synchronized` выше).
+
+### Пример с ошибками: MessageBox с if и затиранием слота
+```java
+public class MessageBox {
+    private String message;
+
+    public synchronized String receive() throws InterruptedException {
+        if (message == null) wait();  // ОШИБКА: if вместо while
+        String result = message;      // может быть null после spurious wakeup или конкуренции
+        message = null;
+        return result;                // sender не уведомлён об освобождении слота
+    }
+
+    public synchronized void send(String value) {
+        message = value;              // ОШИБКА: может затереть непрочитанное сообщение
+        notify();                     // при нескольких ожидающих может разбудить не того
+    }
+}
+```
+
+Сценарий потери данных: `send("A")`, затем `send("B")`, затем `receive()`: первое сообщение `A` потеряно. Сценарий неверного чтения: reader проснулся без реального `send` или после того, как другой reader забрал сообщение, `if` не перепроверяет `message` и возвращается `null`.
+
+Нюанс: в узком примере ровно с одним producer, одним consumer и одной отправкой, при отсутствии spurious wakeup, исходный код обычно отработает, но это не надёжная общая реализация producer-consumer. `notify()` для узкого случая 1:1 может быть достаточно, однако `notifyAll()` проще для учебного буфера с несколькими ожидающими и разными условиями; при высокой конкуренции у него есть цена в виде лишних пробуждений.
+
+### Исправленная реализация
+Bounded buffer (ограниченный буфер) размером 1:
+
+```java
+import java.util.Objects;
+
+public class MessageBox {
+    private String message;
+
+    public synchronized String receive() throws InterruptedException {
+        while (message == null) {
+            wait();  // отпускает монитор this; при возобновлении захватывает его вновь
+        }
+        String result = message;
+        message = null;
+        notifyAll(); // уведомить senders, ожидающих свободный слот
+        return result;
+    }
+
+    public synchronized void send(String value) throws InterruptedException {
+        Objects.requireNonNull(value);
+        while (message != null) {
+            wait(); // подождать, если слот занят
+        }
+        message = value;
+        notifyAll(); // уведомить receivers
+    }
+}
+```
+
+1. `while` защищает от spurious wakeup и конкурентных изменений состояния, условие проверяется под монитором;
+2. `notifyAll()` вызывается после изменения условия и будит как consumers, так и producers; пробуждение не означает немедленное выполнение;
+3. `Objects.requireNonNull()` нужен, потому что `null` служит маркером пустого буфера;
+4. в production обычно предпочитают `BlockingQueue` (`ArrayBlockingQueue<>(1)`, `put`, `take`) или `ReentrantLock` с `Condition` для разных очередей ожидания: так проще корректно обработать backpressure и shutdown;
+5. решение работает внутри одной JVM, между разными pod нужны другие механизмы (Kafka, Redis, БД и др.).
+
+### Пошагово: где останавливается wait и что делает notify
+`wait()` приостанавливает выполнение вызвавшего потока непосредственно в точке вызова, не дожидаясь завершения метода, и освобождает монитор объекта `wait`, позволяя другому потоку войти в `synchronized`. Когда поток уведомили, прервали или произошёл spurious wakeup, он может вернуться из `wait()` только после повторного захвата того же монитора.
+
+```java
+synchronized (box) {
+    System.out.println("A1");
+    box.wait(); // A останавливается ЗДЕСЬ и освобождает монитор box
+    System.out.println("A2"); // не выполнится, пока A не проснётся и не вернёт монитор
+}
+
+// В другом потоке:
+synchronized (box) {
+    System.out.println("B1");
+    box.notify(); // будит ожидающего; поток B не останавливается и монитор не отпускает
+    System.out.println("B2");
+} // только теперь B отпускает монитор box
+```
+
+Иллюстративный порядок при условии, что A уже находится в `wait()` до входа B: `A1 -> B1 -> B2 -> A2`. `A2` не может выполниться между `B1` и `B2`, потому что B продолжает владеть монитором `box`. Если `notify` не пришёл или задержался, A может ждать дальше; возможно и ложное пробуждение. `wait` можно вызывать только владея тем же монитором, а не любым `synchronized`.
+
+`Thread.sleep()` тоже останавливает текущий поток сразу, но не отпускает мониторы; `notify()` пробуждает другого ожидающего, но не приостанавливает notifier. Это не очередь сообщений: уведомления не накапливаются, если в момент `notify()` никто не ждёт.
+
+### Сравнение wait, notify, notifyAll, sleep и synchronized
+| Метод или механизм | Освобождает захваченный intrinsic monitor? | Действие |
+|---|---|---|
+| `Object.wait()` | Да, монитор объекта вызова | Ждёт изменения условия, сигнала, прерывания или возможного spurious wakeup |
+| `Object.notify()` | Нет | Уведомляет одного ожидающего; notifier удерживает монитор до выхода из `synchronized` |
+| `Object.notifyAll()` | Нет | Уведомляет всех ожидающих для данного объекта; каждый затем конкурирует за монитор |
+| `Thread.sleep()` | Нет | Приостанавливает текущий поток на время, не уступая мониторы |
+| `synchronized` | Освобождение при выходе из блока или метода | Взаимное исключение, видимость и happens-before через монитор |
+
+JDK 21-23: `wait()` в virtual thread закрепляет (pin) carrier thread, см. раздел «Virtual Threads» (`## Virtual Threads` в этом же файле); в JDK 24 и новее закрепление при `synchronized` и `wait` снято (JEP 491).
 
 ## volatile
 Когда две нити работают с одной и той же переменной, каждая из них может держать ее значение не напрямую из общей памяти, а в своем локальном кэше или регистрах процессора.  
@@ -729,7 +931,7 @@ for (int i = 0; i < 10_000; i++) {
 2. ограниченное количество потоков;
 3. ограниченная очередь;
 4. timeout на уровне клиента, например connection timeout и response timeout;
-5. ограничение количества одновременных вызовов во внешний сервис;
+5. ограничение количества одновременных вызовов во внешний сервис (паттерн Bulkhead, см. Resilience → Bulkhead);
 6. наблюдаемые отказы при перегрузке.
 
 Более безопасная настройка может выглядеть так:
@@ -931,6 +1133,10 @@ class DashboardService {
 ## Virtual Threads
 Virtual threads появились как production ready механизм в Java 21. Это очень лёгкие потоки, которыми управляет JVM, а не напрямую пул platform threads. Их ключевая цель состоит в том, чтобы сделать блокирующий стиль кода снова масштабируемым для high concurrency сценариев.
 
+**Версии:** preview в Java 19/20, полноценная поддержка (JEP 444) в **Java 21**, не в Java 17. Virtual thread является обычным `java.lang.Thread` на уровне API, но **не привязан один-к-одному к OS/platform thread**. JVM выполняет множество virtual threads на сравнительно небольшом количестве **carrier threads** (по умолчанию планировщик на базе `ForkJoinPool`).
+
+**Модель:** при поддерживаемой блокирующей операции (например, network I/O в JDK/совместимых библиотеках) JVM может **unmount** virtual thread с carrier; carrier продолжит другие задачи. Когда I/O завершается, virtual thread снова получает carrier и продолжает код после блокирующего вызова. Это не ускоряет сам SQL и не создаёт одновременное исполнение миллиона CPU-bound операций. Число virtual threads может быть очень большим, но ограничено памятью, downstream capacity и прочими ресурсами. Стек virtual thread представлен chunk-ами/объектами в Java Heap и управляется динамически; некорректно обещать фиксированный размер «несколько KB» на каждый поток.
+
 **_Важно понимать_**, что:
 1. virtual thread не делает CPU bound код быстрее;
 2. virtual thread особенно полезен, когда задача большую часть времени ждёт сеть, базу данных, файловую систему или внешний сервис;
@@ -947,23 +1153,86 @@ try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
 }
 ```
 
+```java
+// Java 21+: одна задача: один virtual thread
+Thread t = Thread.ofVirtual().start(() -> {
+    User user = userRepository.loadUser(42L); // blocking code
+    System.out.println(user);
+});
+t.join();
+```
+
 ### Ограничения virtual threads
 Virtual threads не заменяют правильную работу с ограниченными ресурсами. Если в приложении узким местом являются соединения к БД, HTTP connection pool, rate limits или пропускная способность внешнего сервиса, увеличение числа virtual threads само по себе проблему не решает.
 
-Другая важная особенность состоит в том, что некоторые операции могут приводить к `pinning`. В таком случае virtual thread не снимается с `carrier thread`, и platform thread удерживается дольше, чем хотелось бы. Это снижает выигрыш от модели virtual threads. На практике такой эффект особенно нежелателен для долгих блокировок внутри `synchronized`, native code и некоторых других операций.
+Другая важная особенность состоит в том, что некоторые операции могут приводить к `pinning`. В таком случае virtual thread не снимается с `carrier thread`, и platform thread удерживается дольше, чем хотелось бы. Это снижает выигрыш от модели virtual threads. На практике такой эффект особенно нежелателен для долгих блокировок внутри `synchronized`, native code и некоторых других операций. Версионная оговорка: до Java 24 блокирующий вызов внутри `synchronized` закреплял (pin) virtual thread за carrier; начиная с Java 24 (JEP 491) pinning на `synchronized`/мониторах по большей части устранён, но остаётся для native/foreign-вызовов и ряда других случаев. Не следует опираться на устаревшее универсальное правило «с `synchronized` virtual threads нельзя»; при проблемах проверять JFR / thread dumps и версию JDK.
 
 Virtual threads хорошо подходят для `request per thread` модели, но не отменяют необходимость backpressure, таймаутов и ограничения конкуренции (если downstream система отвечает медленно, большое число virtual threads лишь позволит накопить больше ожидающих задач).
 
 В Spring Boot на Java 21+ virtual threads можно включить через свойство `spring.threads.virtual.enabled=true`. Это не делает приложение автоматически быстрее, но позволяет проще масштабировать blocking request handling сценарий.
 
+**Практический Spring MVC пример БЕЗ явного `Executor`:** обычный синхронный endpoint можно оставить как есть: Spring Boot с поддерживаемым Servlet container использует virtual threads для обработки запросов после настройки ниже.
+
+```java
+@RestController
+@RequiredArgsConstructor
+class UserController {
+    private final UserRepository repository;
+
+    @GetMapping("/users/{id}")
+    public UserDto get(@PathVariable Long id) {
+        // Обычный blocking JDBC / Spring Data JPA. Никаких Mono и newVirtualThreadPerTaskExecutor.
+        System.out.println("virtual=" + Thread.currentThread().isVirtual());
+        // В REST отдавать DTO, а не entity
+        return repository.findById(id).map(UserDto::from).orElseThrow();
+    }
+}
+```
+
+Контроллеру не нужна «виртуальная парадигма» и ручное создание `Executor`: исходный императивный код остаётся прежним. **Настройка не гарантирует**, что *все* пользовательские executors, сторонние библиотеки и компоненты WebFlux переключатся на виртуальные потоки. В существующем WebFlux/Netty pipeline работа event-loop остаётся реактивной; не следует автоматически запускать блокирующий JDBC на Netty event loop. Включение виртуальных потоков не снимает лимиты HikariCP/DB connections и не ускоряет CPU-bound задачи. Нужны измерения latency, throughput, connection pool wait и нагрузочное тестирование.
+
+**Spring Boot 3.2+ / Java 21+:**
+
+```yaml
+spring:
+  threads:
+    virtual:
+      enabled: true
+  main:
+    keep-alive: true # при необходимости не давать JVM завершиться,
+                     # когда остались только daemon virtual threads
+```
+
+С этой настройкой поддерживаемый embedded servlet container (например, Tomcat) может обрабатывать запросы на virtual threads, и автоматически создаваемые task executors/schedulers Boot используют virtual threads. **Но не произвольный вручную определённый Executor bean**, и не вся библиотека автоматически начинает работать без блокировок. `spring.main.keep-alive` особенно релевантен приложениям с `@Scheduled` и отсутствующими non-daemon threads. Настройки размера обычных thread pools могут перестать влиять на virtual-thread execution, поэтому сверять с версией Spring Boot.
+
 **_Практическое правило:_**
 1. если задача представляет собой много независимых блокирующих I/O вызовов, сначала стоит подумать про virtual threads;
 2. если уже требуется декларативная композиция, реактивные пайплайны или сложные callback цепочки, тогда `CompletableFuture` и `Reactor` по прежнему могут быть уместны.
 
+**Virtual Threads vs Reactor/WebFlux:**
+
+| Аспект | Virtual Threads | Reactor / WebFlux |
+|---|---|---|
+| Модель | Императивный последовательный код, `Thread` | Асинхронный `Mono`/`Flux` pipeline |
+| Ожидание I/O | Virtual thread паркуется/обычно unmount | Non-blocking callbacks / event loop |
+| Blocking JDBC | Естественно подходит; ждёт DB, но не обязан занимать carrier | Blocking JDBC нельзя выполнять на event loop; R2DBC или явный offloading |
+| Backpressure | Нет встроенного протокола Reactive Streams | `request(n)` и операторы потока |
+| Streaming и композиция | Возможны, но нужны свои механизмы управления | Сильная сторона Reactor |
+| CPU-bound задачи | Не повышают вычислительную параллельность | Также ограничены CPU и scheduler |
+| Дебаг/контекст | Привычный call stack, `ThreadLocal` осторожно | Reactor Context и асинхронный pipeline |
+
+**Выбор:** для типичного Spring MVC + blocking JDBC сервиса с высоким количеством I/O waits virtual threads являются хорошим кандидатом (после нагрузочных тестов); для существующего Reactor/WebFlux приложения с non-blocking I/O, streaming, backpressure не стоит автоматически переписывать всё на Loom. Это не абсолютное «одно лучше другого».
+
+**Критичные production нюансы:**
+1. Virtual threads не снимают ограничения `HikariCP maximumPoolSize`, DB max connections, rate limits, file descriptors, CPU/RAM. Для 1000 запросов и пула на 20 connections одновременно выполнять SQL смогут не более ~20 запросов, остальные ждут;
+2. **Pinning зависит от версии JDK** (см. оговорку выше); проверять JFR / thread dumps;
+3. Virtual threads обычно **не нужно pooling-овать** (create per task); ограничивать дорогие downstream operations отдельно: semaphore / connection pool / bulkhead;
+4. Дорогой `ThreadLocal` на миллионах virtual threads может резко увеличить расход памяти. Virtual thread является daemon thread; JVM lifecycle проверять.
+
 ### Carrier thread и pinning
 `Carrier thread` представляет собой обычный platform thread, на котором JVM в текущий момент выполняет virtual thread.
 
-`Pinning` представляет собой ситуацию, когда virtual thread не может быть снят с `carrier thread` во время блокировки. В результате `carrier thread` остаётся занятым и не может быть переиспользован для выполнения других virtual threads (это не ломает корректность программы, но ухудшает масштабируемость).
+`Pinning` представляет собой ситуацию, когда virtual thread не может быть снят с `carrier thread` во время блокировки. В результате `carrier thread` остаётся занятым и не может быть переиспользован для выполнения других virtual threads (это не ломает корректность программы, но ухудшает масштабируемость). Версионные детали pinning на `synchronized` (JDK до 24 и JEP 491) см. в версионной оговорке выше, в разделе «Ограничения virtual threads».
 
 **_Если упростить:_**
 1. без `pinning` virtual thread блокируется, JVM снимает его с `carrier thread`, а `carrier thread` идёт выполнять другую задачу;
@@ -1021,3 +1290,9 @@ Livelock (или активная блокировка) представляет
 3. https://javarush.com/quests/lectures/questmultithreading.level06.lecture04
 4. https://jsehelper.blogspot.com/2016/01/multithreading-1.html
 5. https://habr.com/ru/articles/213319/
+6. https://docs.oracle.com/javase/specs/jls/se21/html/jls-17.html#jls-17.4.5
+7. https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/atomic/AtomicInteger.html
+8. https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/lang/Thread.html#join()
+9. https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/lang/Object.html
+10. https://docs.oracle.com/javase/specs/jls/se21/html/jls-17.html
+11. https://docs.oracle.com/javase/tutorial/essential/concurrency/guardmeth.html

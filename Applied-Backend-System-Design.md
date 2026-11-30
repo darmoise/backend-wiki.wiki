@@ -264,6 +264,8 @@ create table idempotency_records (
 );
 ```
 
+Идемпотентность обработчиков сообщений (processed_messages, upsert, inbox): [System-Design: Idempotency](https://github.com/darmoise/backend-wiki/wiki/System-Design#idempotency).
+
 ### 3.5. Таблица резервов
 Если ресурс нужно временно удерживать, обычно появляется отдельная таблица резервов.
 
@@ -312,6 +314,8 @@ create table outbox_events (
     processed_at timestamptz
 );
 ```
+
+Концепция и варианты публикации: [System-Design: Transactional outbox](https://github.com/darmoise/backend-wiki/wiki/System-Design#transactional-outbox).
 
 ## 4. Выбор индексов под запросы
 ### 4.1. Общий принцип
@@ -470,6 +474,8 @@ where id = $1
 1. в одной транзакции сохраняется бизнес запись;
 2. в той же транзакции сохраняется outbox event;
 3. отдельный worker отправляет событие наружу.
+
+Концепция и варианты публикации: [System-Design: Transactional outbox](https://github.com/darmoise/backend-wiki/wiki/System-Design#transactional-outbox).
 
 ## 6. Background jobs and async processing
 ### 6.1. Когда background processing оправдан

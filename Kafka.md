@@ -143,6 +143,41 @@ consumer group + topic + partition
 
 Offset хранится в служебном topic Kafka. При рестарте consumer group продолжает чтение с последнего закоммиченного offset.
 
+## `auto.offset.reset`: применяется только при отсутствии валидной позиции
+
+`auto.offset.reset` **не сбрасывает позицию при обычном перезапуске consumer**. Если для **конкретной topic-partition** у consumer group уже есть валидный **committed offset**, consumer стартует с него независимо от `earliest` или `latest`.
+
+Настройка используется, когда у группы **нет committed offset для этой partition** (новая группа, новое назначение partition без сохранённого offset, offset удалён: committed offsets группы без активных consumer'ов удаляются по `offsets.retention.minutes`, по умолчанию 7 суток), **либо сохранённая позиция больше недоступна/недействительна** (например, данные уже удалены по retention). Решение принимается для каждой partition отдельно, а не глобально для всей consumer group.
+
+- `earliest`: перейти на **самый ранний ещё доступный offset** в partition (не обязательно `0`: старые records могли быть удалены);
+- `latest`: перейти на текущий **log end offset**, т.е. пропустить уже доступную историю в этой partition и читать новые записи;
+- `none`: не выбирать начальную позицию автоматически; при отсутствии подходящего offset consumer получит ошибку (`NoOffsetForPartitionException`);
+- начиная с Kafka Clients 4.0 (KIP-1106) также поддерживается `by_duration:<ISO 8601 duration>` (например, `by_duration:P7D`): начать с позиции «сейчас минус указанная длительность»; для более старых клиентов недоступно.
+
+```yaml
+# New group: начальная позиция для каждой partition без committed offset
+spring:
+  kafka:
+    consumer:
+      group-id: payment-service-v2
+      auto-offset-reset: earliest
+```
+
+**Сценарии:**
+
+| Сценарий | Что будет |
+| --- | --- |
+| Та же группа, есть валидный committed offset 150 | Продолжение с 150 независимо от `earliest`/`latest` |
+| Новая `group.id`, `earliest` | Чтение с раннего **доступного** offset каждой partition |
+| Новая `group.id`, `latest` | Старт с конца каждой partition, без replay прошлых записей |
+| Committed offset больше недоступен | Применяется reset policy; история, удалённая retention, невосстановима одним `earliest` |
+
+Для **replay существующей группы** недостаточно сделать restart или поменять `auto.offset.reset`. Нужно **явно сбросить offsets** нужных partitions (например, административной командой при остановленных consumers) либо создать новую `group.id`, учитывая дублирующие бизнес-эффекты. `seek()`/ручное управление позициями представляют собой отдельные механизмы.
+
+`auto.offset.reset` не следует путать с `enable.auto.commit`: первый определяет стартовую позицию при отсутствии валидного offset, второй определяет, коммитит ли consumer offsets автоматически по таймеру (см. `# Auto commit и manual ack`).
+
+**Production gotcha:** при `latest` для partitions, добавленных после старта consumer'ов, записи, пришедшие в новую partition до того, как группа получила для неё позицию, могут быть пропущены; для таких topic нужна явная политика (`earliest`/`none`) и идемпотентная обработка. При replay помнить о retention.
+
 # Auto commit и manual ack
 Auto commit означает, что consumer может периодически коммитить offset независимо от того, завершилась ли бизнес-обработка. Для важных бизнес-сценариев это опасно.
 
@@ -243,7 +278,7 @@ Leader partition должен записать сообщение и ответ�
 ```
 
 ## `acks=all`
-Leader подтверждает запись только после записи на нужное количество in-sync replicas.
+При `acks=all` leader подтверждает запись, когда её подтвердили **все реплики текущего ISR**; при этом размер ISR должен быть не меньше `min.insync.replicas`, иначе запись отклоняется.
 
 Типичная production-связка для важных событий:
 
@@ -300,6 +335,27 @@ Producer пишет в leader. Followers копируют данные с leader
 
 Если ISR стал меньше `min.insync.replicas`, producer получит ошибку вроде `NotEnoughReplicasException`. Это лучше, чем молча принять важное сообщение на одну replica и потерять его при сбое.
 
+Различаются два исключения: `NotEnoughReplicasException` (ISR недостаточно до принятия записи) и `NotEnoughReplicasAfterAppendException` (ISR сократился после добавления записи leader'ом, но до выполнения гарантии; результат неоднозначен для producer). Без `enable.idempotence=true` повторная отправка может создать дубликат записи в Kafka. С idempotent producer (по умолчанию включён с Kafka 3.0) повторы внутри producer не дублируют запись, но прикладной повторный `send()` и внешние побочные эффекты (PostgreSQL, HTTP) требуют идемпотентности consumer'а.
+
+`replication.factor` считает все replica, включая leader: при `replication.factor=3` всего три replica (leader L и followers F1, F2). Leader входит в ISR, поэтому размер ISR тоже включает leader: при `min.insync.replicas=2` достаточно leader и одного follower, а не leader и двух followers. Для `acks=all`:
+
+```text
+RF=3, minISR=2:
+ISR={L,F1,F2}, acks=all → OK после подтверждения всех трёх replica из ISR
+ISR={L,F1},    acks=all → OK после подтверждения обеих replica из ISR
+ISR={L},       acks=all → нет успешной записи: размер ISR меньше minISR
+
+RF=4, minISR=3:
+ISR={L,F1},    acks=all → нет успешной записи: размер ISR равен 2, что меньше minISR
+ISR={L,F1},    acks=1   → leader может подтвердить запись, но надёжность ниже
+```
+
+Ловушка: при трёх replica в ISR `acks=all` не означает, что достаточно любых двух ACK. `minISR` задаёт минимальный допустимый размер ISR, а `acks=all` ориентируется на весь текущий ISR. `min.insync.replicas` действует только для записей с `acks=all` и представляет собой порог для записи, а не минимальное число replica для работы кластера. При ошибке producer может повторять отправку в пределах `delivery.timeout.ms`, а не пассивно ждать возврата replica.
+
+**Важные ограничения:** `replication.factor=3` не означает, что все три copies обязательно участвуют в текущей записи: смотрим на размер ISR. `min.insync.replicas=2` не делает replication синхронной в смысле отдельного 2PC/консенсуса между произвольными внешними системами и не гарантирует сохранность в любом мыслимом failure scenario. Настройки повышают durability ценой availability при отказах. Producer idempotence помогает избежать дублирования при retries в поддерживаемом контексте Kafka, но **не делает внешние PostgreSQL side effects exactly-once**. В версиях Kafka с включённым Eligible Leader Replicas (ELR) детали `min.insync.replicas` следует сверять с документацией конкретного кластера.
+
+**Production scenario:** topic с RF=3, minISR=2, `acks=all`. Две followers вышли из ISR, остался один leader. Producer будет повторять отправку в пределах `retries`/`delivery.timeout.ms` (ошибки `NotEnoughReplicas*` retriable) и вернёт ошибку по исчерпании срока. Если остались две in-sync replicas, запись возможна после подтверждения обеих. Следует мониторить `UnderMinIsrPartitionCount`, ISR shrink/expand rate, ошибки и latency producer и broker health; не решать проблему автоматическим уменьшением `min.insync.replicas` без оценки риска потери данных.
+
 ## Unclean leader election
 Unclean leader election означает, что Kafka может выбрать новым leader replica, которая не была в ISR и могла отставать.
 
@@ -339,6 +395,8 @@ Kafka transaction позволяет атомарно записать output re
 
 Для этого используется `transactional.id` и операция `sendOffsetsToTransaction(...)`.
 
+Общая картина гарантий доставки и роль идемпотентности: [System-Design: Гарантии доставки](https://github.com/darmoise/backend-wiki/wiki/System-Design#%D0%B3%D0%B0%D1%80%D0%B0%D0%BD%D1%82%D0%B8%D0%B8-%D0%B4%D0%BE%D1%81%D1%82%D0%B0%D0%B2%D0%BA%D0%B8).
+
 # Kafka transactions и PostgreSQL
 Kafka transactions не решают автоматически атомарность между PostgreSQL и Kafka.
 
@@ -365,6 +423,8 @@ commit PostgreSQL -> fail
 
 # Transactional Outbox
 Outbox pattern нужен, чтобы связать бизнес-изменение в PostgreSQL и публикацию события в Kafka без распределенной транзакции.
+
+Общая концепция (проблема dual write, inbox, идемпотентность): [System-Design: Transactional outbox](https://github.com/darmoise/backend-wiki/wiki/System-Design#transactional-outbox).
 
 Плохой вариант:
 
@@ -442,6 +502,26 @@ Outbox обычно дает at-least-once publication, а не глобальн
 Для низкой задержки можно использовать CDC. Приложение пишет бизнес-строку и outbox-запись в PostgreSQL. Debezium читает WAL и публикует outbox events в Kafka. Тогда Spring-сервис не занимается polling outbox-таблицы.
 
 Это не отменяет необходимости думать о schema evolution, идемпотентности и мониторинге lag.
+
+### Debezium (Change Data Capture)
+**Debezium** представляет собой инструмент для CDC: отслеживает изменения в базе данных и автоматически отправляет их в Kafka.
+
+```
+PostgreSQL (INSERT в outbox)
+    -> WAL (журнал изменений)
+    -> Debezium (читает WAL)
+    -> Kafka (топик outbox.events)
+    -> payment-service (consumer)
+```
+
+**Преимущества перед шедулером (polling):**
+- Минимальная задержка (миллисекунды вместо интервала опроса)
+- Нет нагрузки на базу от постоянных SELECT-запросов
+- Не нужен флаг `sent`: Debezium отслеживает позицию в WAL, как Kafka consumer отслеживает offset
+
+Флаг `sent` относится к варианту таблицы outbox для polling: [System-Design: Transactional outbox](https://github.com/darmoise/backend-wiki/wiki/System-Design#transactional-outbox).
+
+По сути Debezium превращает базу данных в источник событий.
 
 # Retry, poison messages и DLT
 Kafka broker не знает бизнес-смысла ошибки в consumer-е. Retry обычно реализуется на стороне consumer-а или через retry topics.
@@ -569,7 +649,7 @@ Rebalance представляет собой перераспределение
 4. часть partitions временно не читается;
 5. диагностика становится сложнее.
 
-`max.poll.interval.ms` задает максимальное время между вызовами `poll()`. Если listener взял batch и обрабатывает его дольше этого времени, consumer могут исключить из group.
+`max.poll.interval.ms` задает максимальное время между вызовами `poll()`. Если listener взял batch и обрабатывает его дольше этого времени, consumer могут исключить из group (подробнее ниже, в разделе «max.poll.interval.ms и max.poll.records: что происходит при долгой обработке»).
 
 Практические меры:
 1. уменьшить `max.poll.records`, если batch обрабатывается долго;
@@ -580,6 +660,43 @@ Rebalance представляет собой перераспределение
 6. настроить graceful shutdown в Kubernetes;
 7. не делать агрессивные liveness probes;
 8. следить за PostgreSQL latency, потому что медленная БД может выбивать consumer из group.
+
+## max.poll.interval.ms и max.poll.records: что происходит при долгой обработке
+```properties
+enable.auto.commit=false
+max.poll.interval.ms=300000 # 5 минут (значение по умолчанию)
+max.poll.records=500        # значение по умолчанию
+```
+
+Механика:
+1. `KafkaConsumer.poll()` вызывает приложение, а не Kafka по расписанию. `max.poll.interval.ms` представляет собой максимально допустимый интервал между вызовами `poll()` при использовании consumer group management, а не минимальную задержку и не интервал таймера: `poll()` можно вызывать через секунду или через три минуты, но если до следующего вызова прошло больше пяти минут, это нарушение;
+2. отдельно выполняются heartbeats для членства в consumer group; их наличие не заменяет прогресс через `poll()`. `heartbeat.interval.ms` с session timeout и `max.poll.interval.ms` относятся к разным механизмам;
+3. `max.poll.records` ограничивает число records, возвращаемых за один вызов `poll()`, и не является лимитом общего размера внутренней fetch-загрузки. Меньшее число records обычно сокращает максимальную длительность синхронного цикла обработки, но не гарантирует предсказуемое время, если отдельные операции долго блокируются.
+
+В Spring Kafka `poll()` вызывает listener container, а время работы listener между двумя вызовами `poll()` и есть время обработки, которое должно укладываться в `max.poll.interval.ms`.
+
+Пример: batch из 500 records, PostgreSQL обрабатывает его 10 минут.
+
+| Момент | Что происходит |
+|---|---|
+| `t=0` | `poll()` возвращает до 500 records; приложение начинает выполнять SQL |
+| `t≈5 мин` | Превышен `max.poll.interval.ms=300000`, потому что новый `poll()` не был вызван |
+| После превышения | При обычном динамическом членстве consumer теряет членство и partitions, а группа может перераспределить их через rebalance |
+| `t=10 мин` | Обработка в PostgreSQL завершилась; запоздалый offset commit может завершиться `CommitFailedException` (проблемой поколения группы); уже обработанные records могут быть повторно доставлены другому consumer |
+
+После превышения интервала consumer на следующем вызове `poll()` заново вступает в группу, то есть он не «мёртв навсегда».
+
+Нюанс static membership: при `group.instance.id` после превышения `max.poll.interval.ms` consumer перестаёт слать heartbeats, но assignment может быть переназначен лишь после истечения session timeout; при новом consumer group protocol используются настройки session timeout, управляемые брокером. Поведение зависит от версии и протокола группы, обобщать без контекста не стоит.
+
+Отдельные границы commit: `enable.auto.commit=false` означает только отсутствие автоматического commit Kafka offsets, но не означает, что PostgreSQL не сделал commit. PostgreSQL может успешно зафиксировать изменения, а Kafka offset останется неподтверждённым, и тогда обработка повторится. Поэтому нужен idempotent consumer или deduplication в одной транзакции БД, либо другая корректная гарантия обработки. Offset commit не равен commit в БД.
+
+Варианты решения (простые меры из списка практических мер выше повторять не нужно):
+1. увеличить интервал, например `max.poll.interval.ms=900000` (15 минут) при характерных 10-минутных batch: быстрый допустимый fix, но дольше замечается зависшая обработка и растёт recovery latency, а при редких превышениях проблема остаётся; значение нужно выбирать по реальному распределению времени обработки с запасом;
+2. уменьшить batch, например `max.poll.records=50`, если обработка примерно пропорциональна числу records: больше вызовов `poll()` и возможный overhead, а один зависший record всё равно может превысить интервал; полезно рассмотреть batch insert и upsert в PostgreSQL, bulk operations и таймауты downstream;
+3. polling loop плюс workers: consumer thread регулярно вызывает `poll()`, а длительная работа делегируется bounded worker pool с backpressure; для загруженных partitions применяются `pause` и `resume`, а `poll()` продолжает вызываться ради жизненного цикла группы. `KafkaConsumer` не thread-safe, поэтому операции consumer и commit выполняются на управляющем потоке. Нельзя коммитить offset дальше самого раннего незавершённого record в partition: нужны упорядоченные завершённые offsets, обработка revocation и rebalance, отмены, retry, bounded queue и idempotency. Это сложнее, чем увеличить timeout;
+4. операционно: измерять max и percentile времени обработки batch, consumer lag, poll interval, rebalance rate и насыщение пула соединений с БД. Масштабирование consumers помогает при достаточном числе partitions, но не заменяет контроль длительности одного batch.
+
+Пример выше относится к обычному `KafkaConsumer`, который напрямую вызывает `poll()` в приложении. В Kafka Connect жизненным циклом polling и выполнения task управляет connector framework, а доступные настройки зависят от connector и worker.
 
 # Retention и log compaction
 Retention и log compaction решают разные задачи.

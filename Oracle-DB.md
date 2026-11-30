@@ -303,6 +303,8 @@ BEGIN
 END;
 ```
 
+Вызов процедуры из Java через JDBC (`CallableStatement`, `{call proc(?, ?)}`): см. JDBC.md.
+
 **Исключения:**
 ```sql
 BEGIN

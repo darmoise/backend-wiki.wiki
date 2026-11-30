@@ -160,6 +160,23 @@ Redis часто используют как внешний кэш между п
 
 Удаление ключа после `commit` обычно безопаснее, чем обновление Redis до завершения транзакции. Если записать новое значение в Redis до `commit`, а затем транзакция в БД откатится, кэш начнет содержать состояние, которого нет в основной БД.
 
+Опасно удалять ключ **до COMMIT** в БД (пример при `READ COMMITTED`):
+
+```text
+Writer                         Reader
+BEGIN
+UPDATE users SET name='Bob'
+DEL user:42
+                               GET user:42 -> MISS
+                               SELECT PostgreSQL -> 'Alice' (READ COMMITTED)
+                               SET user:42 = 'Alice'
+COMMIT                         # Redis содержит Alice, DB содержит Bob
+```
+
+**Сбой Redis:** если `redis.delete` внутри `@Transactional` выбросил unchecked exception и оно вышло из proxy method, Spring обычно откатит DB write, хотя сама Redis-операция не участвует в DB transaction. Наоборот, если Redis DEL успел пройти, а DB затем откатилась, Redis не «откатит» DEL. Это может без причины связать доступность основной бизнес-записи с доступностью кэша.
+
+Первый шаг исправления: инвалидировать **после успешного DB COMMIT**, например с `@TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)` или соответствующим `TransactionSynchronization` (см. Spring-Boot.md, раздел `@EventListener` и `@TransactionalEventListener`). Это исключает конкретную гонку *delete before commit*, но само по себе не обеспечивает строгую согласованность: падение процесса между DB COMMIT и инвалидацией оставляет старый кэш.
+
 Даже при инвалидации после `commit` **возможна гонка (race condition)**:
 1) **_Первый поток_** не находит данные в кэше (cache miss) -> читает старую версию из БД;
 2) **_Второй поток_** обновляет данные в БД, удаляет ключ из Redis;
@@ -174,9 +191,12 @@ Redis часто используют как внешний кэш между п
 - хранить вместе с payload версию данных, например `version` или `updated_at`;
 - не перезаписывать значение в Redis, если новая запись имеет более старую версию;
 - использовать Lua script или compare-and-set логику, когда важно атомарно проверить версию перед записью;
-- публиковать событие изменения через outbox или CDC, если один объект может кэшироваться несколькими инстансами приложения;
+- публиковать событие изменения через outbox или CDC, если один объект может кэшироваться несколькими инстансами приложения (для надёжной доставки инвалидации событие записывается в той же DB transaction, а publisher/CDC и idempotent invalidation consumer требуют продуманного ordering и retry; мгновенной атомарности DB и Redis это не даёт);
 - читать из основной БД на критичном пути, если требуется строгий `read-after-write`;
-- не применять `cache-aside` для данных, где недопустима даже кратковременная неконсистентность.
+- не применять `cache-aside` для данных, где недопустима даже кратковременная неконсистентность;
+- для bounded staleness комбинировать TTL, инвалидацию после commit, retries и мониторинг: допустимый уровень устаревания задаёт бизнес, а не Redis;
+- помнить, что cache update и write-through представляют собой две записи в независимые системы: при сбое между ними нужна стратегия repair/retry, а утверждать, что строгая консистентность гарантирована автоматически, нельзя;
+- не использовать eventual cache для проверки прав, баланса и доступных средств: читать authoritative DB либо проектировать специальные consistency guarantees.
 
 ## Write-through
 Представляет собой паттерн, при котором запись **обновляет** и основную БД, и кэш.
@@ -211,6 +231,45 @@ Redis часто используют как внешний кэш между п
 3. `user:42:permissions`;
 4. `organization:7:members`;
 5. `feed:user:42`.
+
+**_Паттерны и их компромиссы:_**
+
+| Паттерн | Как работает | Trade-off |
+| --- | --- | --- |
+| Cache Aside / Lazy Loading | На miss читает DB; при записи инвалидирует | Прост, но stampede и stale-fill races |
+| Write-Through | Пишет в DB и cache при update | Больше write-latency, **нет общей атомарности** |
+| Write-Behind / Write-Back | Сначала cache, затем асинхронно DB | Быстро, но есть риск потери неподтверждённого DB-write |
+| Write-Around | Пишет сразу в DB без cache; данные кэшируются при чтении | Удобно для редко читаемых записей, первый read это miss |
+| Stale-While-Revalidate | Можно временно вернуть stale и перезагрузить фоновой задачей | Лучшая latency ценой возможного устаревания |
+| Event-driven invalidation + Outbox | DB commit и durable event, затем удаление/обновление cache | Надёжная доставка, но eventual consistency и lag |
+
+## Cache stampede (dogpile) и single flight
+
+Пример: `product:42` является очень популярным ключом. TTL одновременно истёк, пришло 1000 HTTP-запросов. Если каждый независимый `cache.get` обнаружит miss и вызовет `repository.findById`, получится до 1000 одинаковых запросов к PostgreSQL. Это **cache stampede / dogpile**. Состояние может усугубить одновременное истечение TTL многих ключей (*cache avalanche*; случайные TTL jitter помогают против синхронного expiry).
+
+**Single Flight / Request Coalescing:** для одного ключа запускается одна загрузка, а остальные ждут ограниченное время (или получают stale value при допустимости). Внутри одного Java-процесса можно координировать загрузки через per-key `CompletableFuture`, loading cache вроде Caffeine или per-key lock. **Java `synchronized` не координирует несколько pod'ов.** Между pod'ами можно использовать Redis lease (см. также раздел Distributed locks):
+
+```redis
+SET lock:product:42 <random-unique-token> NX PX 5000
+```
+
+- успешно получивший lock **ещё раз** проверяет cache (double-check), читает БД, записывает значение с TTL, затем освобождает lock только если token совпадает (Lua-скрипт compare-and-delete либо `DELEX key IFEQ <token>` в Redis 8.4+);
+- остальные не штурмуют PostgreSQL: ждут с **bounded backoff + jitter**, пробуют cache повторно, имеют timeout/fallback; если разрешено, могут получить stale value;
+- нельзя безусловно делать `DEL lock:product:42`: lease мог истечь, после чего lock получил другой процесс;
+- если загрузка из DB длится дольше lease TTL, возможен второй loader. Если владелец умер, lock должен исчезнуть по TTL. Redis failover и network partitions тоже влияют на гарантию; **Single Flight защищает от нагрузки и не является транзакционной гарантией «ровно один SQL»**;
+- параллельные *разные* ключи загружаются независимо; глобальная очередь для всех ключей может стать bottleneck.
+
+**Дополнительные подходы:** TTL jitter; раннее обновление популярных ключей (refresh-ahead); stale-while-revalidate (soft TTL для обновления, hard TTL как предел устаревания); stale-if-error, если бизнес допускает старые данные; rate limit / semaphore на загрузку из БД; negative caching отсутствующих ключей с коротким TTL (защита от cache penetration), осторожно с последствиями появления новых данных.
+
+| Механизм | Польза | Ограничения |
+| --- | --- | --- |
+| Local per-key single flight | Простота в одном JVM | Не работает между pod'ами |
+| Redis lock `SET NX PX` | Координация pod'ов | TTL, ownership, Redis faults, ожидание |
+| TTL jitter | Снижает одновременное истечение | Не устраняет горячий одиночный ключ |
+| Stale-while-revalidate | Низкая latency при refresh | Допускает stale reads |
+| Refresh-ahead | Греет hot keys | Лишняя работа при спаде популярности |
+
+**Практический вывод:** при 1000 запросов к одному ключу с cache miss выполняется одна загрузка под per-key lock с double check; остальные ждут ограниченное время (bounded wait), lock имеет timeout и fallback; следить за метриками `cache_hit_ratio`, `db_load`, `lock_wait`, `stale_served`.
 
 # Rate limiting
 Ограничивает количество действий за период времени (например, один пользователь может сделать не больше 100 запросов в минуту).
@@ -613,6 +672,51 @@ MGET user:{42}:profile user:{42}:settings user:{42}:permissions
 
 Cluster сложнее Sentinel. Перед выбором Cluster нужно убедиться, что проблема действительно в объеме данных или пропускной способности записи, а не в неправильной модели ключей, больших значениях, отсутствии TTL или неудачных командах.
 
+## Sentinel vs Cluster: кто выбирает новый master
+
+| Свойство | Redis Sentinel | Redis Cluster |
+|---|---|---|
+| Главная задача | HA и automatic failover для master с replicas | Sharding (16 384 hash slots) + HA/failover |
+| Кто обнаруживает/подтверждает сбой | Sentinel: `SDOWN` (один Sentinel), `ODOWN` (quorum Sentinels) | Cluster nodes: `PFAIL`, затем подтверждённый `FAIL` |
+| Кто выбирает лидера failover | Sentinels авторизуют Sentinel-лидера; для failover нужна также majority Sentinels | Реплика сама выдвигается; за неё голосуют **master-узлы** кластера |
+| Как выбирают реплику | Sentinel-лидер оценивает доступность, priority, offset и другие критерии | Более актуальная replica обычно **первой начинает election**, а masters голосуют за **первую подходящую** заявку, не сравнивая offsets всех реплик |
+| Strong consistency? | **Нет** | **Нет** |
+
+### Redis Cluster: механизм election
+
+1. Исходный master обслуживал slots и был признан `FAIL`. Реплика должна быть достаточно свежей/подходящей, чтобы участвовать в election;
+2. реплики назначают себе `REPLICA_RANK` по **replication offset** (более свежая replica имеет меньший rank: 0, 1, 2...). Отправить заявку они пытаются после задержки `500ms + random(0..500ms) + REPLICA_RANK * 1000ms`;
+3. кандидат увеличивает `currentEpoch` и рассылает master-узлам `FAILOVER_AUTH_REQUEST`;
+4. каждый master проверяет, что прежний master в `FAIL`, эпоха заявки актуальна, он не отдал голос в этом election epoch и выполняются остальные ограничения. **Master не выбирает самую свежую replica сравнением offsets всех кандидатов**;
+5. получив подтверждения от **большинства master-узлов**, replica побеждает, становится новым master и объявляет новый `configEpoch` для hash slots. Если большинство не получено, повторные выборы проходят после задержки;
+6. вернувшийся прежний master не возвращает себе роль автоматически: топология и более новый `configEpoch` приводят к переподчинению его новому master (обычно в роли replica).
+
+Важно: это **не «выбираем строго самый большой replication offset»** и не «кто первый громче объявил себя master». Это сочетание приоритета свежести на этапе старта election, голосования master-узлов и majority. Даже победившая самая свежая replica может не содержать последние подтверждённые записи.
+
+### `SET key value` → `OK`: что гарантирует Redis?
+
+Механизм асинхронной репликации, потери записи при failover и `WAIT` описан в разделе `## Replication`. Дополнительно: `OK` означает, что master **успешно применил команду** в своём состоянии. Это **не гарантирует**, что запись сохранена на диск (зависит от persistence AOF/RDB). **Sentinel представляет собой механизм availability/failover, а не strong consistency.** Redis Cluster тоже не даёт strong consistency.
+
+`WAIT numreplicas timeout` дожидается acknowledgement репликации предыдущих записей данного соединения от нужного количества реплик либо истечения тайм-аута: проверять нужно возвращённое количество ACK. **Даже `WAIT` не превращает Redis в strongly consistent store** и не заменяет требования durability и правильную бизнес-модель. Для durability на диске используется отдельная команда `WAITAOF` (Redis 7.2+) и конфигурация persistence.
+
+### Как решать, разрешены ли stale reads?
+
+Это **бизнес-требование**, а не свойство, которое Redis автоматически знает. Для рекомендаций и некритичных кэшей допустима устаревшая копия; для проверки денежного баланса, прав доступа или одноразовых токенов требования строже. Выяснять допустимую staleness, read-your-writes, последствия lag и failover.
+
+Технически приложение/Redis client выбирает, куда направить **read operations**: на master (предпочтение актуальности данных) либо на replica (масштабирование чтений с риском lag).
+
+Пример Spring Data Redis + Lettuce (master-replica конфигурация):
+
+```java
+LettuceClientConfiguration clientConfig = LettuceClientConfiguration.builder()
+    .readFrom(ReadFrom.REPLICA_PREFERRED)
+    .build();
+```
+
+`REPLICA_PREFERRED` предпочитает чтения с replicas при их доступности, а `ReadFrom.MASTER` направляет чтения на master. Для разных классов операций могут потребоваться отдельные connection factories/clients. Это **read routing, а не включение strong consistency**. В Redis Cluster чтения с replica требуют поддержки и соответствующего поведения cluster-aware client (в низкоуровневом протоколе используется `READONLY`).
+
+**Production:** не хранить единственную неповторимую запись о финансовой операции только в асинхронно реплицируемом Redis; проектировать durable source of truth, idempotency и восстановление после failover.
+
 # Network partition и консистентность
 
 Redis с replication, Sentinel или Cluster не стоит воспринимать как строго консистентную систему.
@@ -625,6 +729,14 @@ Redis с replication, Sentinel или Cluster не стоит восприним
 5. Cluster может стать недоступным при потере большинства master или при потере master без доступной replica.
 
 Практический вывод: Redis хорошо подходит для быстрых временных данных, кэша и вспомогательных механизмов. Для критичных финансовых, учетных и юридически значимых данных Redis обычно не должен быть единственным источником истины.
+
+## Multi-region Redis: failover и требования к консистентности
+
+- Различать: Redis OSS replication + Sentinel (failover внутри replica set), Redis OSS Cluster (sharding + local failover) и **Redis Software/Cloud Active-Active** (отдельная multi-region CRDT/eventually-consistent модель, доступность зависит от edition/configuration). Обычный Redis Cluster **не даёт автоматически strong consistency между географическими регионами**;
+- определить **RPO** (сколько данных можно потерять) и **RTO** (сколько времени восстанавливаться), допустимость stale reads/writes, поведение при network partition, read locality, собственный источник истины (обычно DB), routing трафика между регионами, DNS/proxy/client failover;
+- асинхронная репликация допускает потерю последних записей при failover, а `WAIT` не превращает Redis в CP/strongly consistent store;
+- при полном падении региона нужна отдельная DR-стратегия (другой регион, доступные реплики, маршрутизация клиентов, cache warm-up, разгрузка DB); не предполагать, что Sentinel в одном регионе автоматически поднимет отдельный Redis Cluster в другом;
+- для независимых кэшей в регионах используются invalidation events или CDC и локальный TTL (eventual consistency); для Active-Active учитывать conflict resolution и компромиссы по доступности.
 
 # Pub/Sub
 Redis Pub/Sub позволяет публиковать сообщение в канал и доставлять его подписчикам, которые в этот момент подключены.
@@ -669,6 +781,15 @@ XADD orders-stream * orderId 42 status CREATED
 XREADGROUP GROUP orders-group consumer-1 COUNT 10 STREAMS orders-stream >
 ```
 
+Группа создаётся командой `XGROUP CREATE`:
+```redis
+XGROUP CREATE orders-stream orders-group 0 MKSTREAM
+```
+
+Значение `0` означает чтение существующей истории, `$` означает только новые сообщения после создания группы.
+
+`XREADGROUP ... >` отдаёт только **новые** сообщения: зависшие pending другого consumer автоматически не передаются, поэтому нужен `XAUTOCLAIM` или собственный recovery. В отличие от Kafka, где partition после падения переназначается, pending остаётся за прежним consumer.
+
 Когда consumer получает сообщение через consumer group, Redis помещает это сообщение в **_pending list_** этой группы (сообщение уже выдано consumer, но еще не подтверждено через `XACK`).
 
 Если consumer получил сообщение, но не вызвал `XACK`, сообщение остается pending.
@@ -696,6 +817,10 @@ XAUTOCLAIM orders-stream orders-group consumer-2 60000 0 COUNT 10
 ```
 
 Эта команда забирает pending messages, которые не подтверждались дольше `60000` миллисекунд, и назначает их consumer `consumer-2`.
+
+`XAUTOCLAIM` возвращает cursor: если pending записей много, обход PEL повторяют с возвращённым cursor, пока не просмотрены нужные части PEL. `min-idle-time` следует выбирать с учётом максимальной нормальной длительности обработки: если значение слишком маленькое, сообщение можно забрать у **ещё живого, но медленного** consumer и начать параллельную обработку. Recovery и retry представляют собой **логику приложения**, а не автоматический rebalancing Kafka.
+
+`XAUTOCLAIM` доступен с Redis 6.2. В Redis 8.4+ есть дополнительная опция `XREADGROUP ... CLAIM min-idle-time`, позволяющая совмещать получение сообщений и reclaim; на старых версиях Redis она отсутствует.
 
 Важно учитывать, что retry может привести к повторной обработке одного и того же сообщения (обработчик должен быть идемпотентным).
 
@@ -730,3 +855,45 @@ XADD orders-stream MAXLEN ~ 10000 * orderId 42 status CREATED
 Redis не знает, успел ли consumer выполнить бизнес-операцию до падения. Поэтому возможны два случая:
 1. операция не была выполнена, и retry нужен;
 2. операция была выполнена, но `XACK` не успел отправиться, и retry приведет к повторной обработке.
+
+## Идемпотентная обработка с PostgreSQL
+
+**Сценарий:** consumer 1 получил событие, закоммитил заказ в PostgreSQL и упал до `XACK`. Consumer 2 использовал `XAUTOCLAIM` и получает ту же запись повторно. Без защиты неидемпотентное изменение (например, `balance = balance + 100`) может выполниться дважды.
+
+Таблица маркеров (пример числовых business IDs):
+
+```sql
+CREATE TABLE processed_events (
+    event_id BIGINT PRIMARY KEY,
+    processed_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+```
+
+Алгоритм **одной DB transaction**:
+
+```sql
+BEGIN;
+INSERT INTO processed_events(event_id)
+VALUES (:eventId)
+ON CONFLICT (event_id) DO NOTHING;
+-- если row count = 1:
+UPDATE orders SET status = :newStatus WHERE id = :orderId;
+-- убедиться, что нужная строка обновлена, иначе ROLLBACK
+COMMIT;
+-- ТОЛЬКО после успешного DB COMMIT выполнить XACK <redis-message-id>.
+```
+
+`XACK` выполняется только после успешного COMMIT. Если `INSERT` вернул 0 строк (дубликат), обработка уже закоммичена другой транзакцией: допустимо не повторять бизнесовый side effect и выполнить `XACK` без повторного эффекта. При rollback основной транзакции marker тоже откатывается, и retry может выполнить действие. Unique constraint защищает и от **конкурентного** повторного выполнения в разных экземплярах приложения при `READ COMMITTED`; подробности защиты уникальным индексом см. в PostgreSQL.md, раздел 5.6.
+
+**Отличать IDs:** Redis Stream message ID назначается конкретной записи. Если один бизнес-event повторно публикуют через другой `XADD`, он получает другой Redis ID. Для дедупликации такого случая нужен **стабильный business `eventId`** в полях события, а не только Redis message ID.
+
+**Delivery guarantees:** между PostgreSQL COMMIT и Redis `XACK` нет общей atomic transaction. Crash между ними приводит к redelivery, поэтому идемпотентность обязательна. `XACK` до commit рискует потерей бизнес-эффекта при сбое БД. Потеря или обрезка самих записей Redis (replication/failover/retention, `XTRIM`/`XDEL`) представляет собой отдельный риск: PEL не заменяет политику долговечности и удержания payload. Для повторных ошибок потребуются retry policy, ограничение числа попыток, мониторинг PEL/idle/delivery count и собственный DLQ или parking-stream workflow.
+
+## Сравнение с Kafka
+
+| Ситуация | Kafka consumer group | Redis Streams consumer group |
+| --- | --- | --- |
+| После выдачи сообщения | Consumer продвигает локальную позицию; committed offsets хранятся отдельно | Запись появляется в PEL конкретного consumer группы |
+| Crash до подтверждения | Новый владелец partition может перечитать после последнего committed offset | Pending остается за прежним consumer; нужен `XAUTOCLAIM` или другая recovery-логика |
+| Подтверждение | Commit offset (позиция следующего сообщения) | `XACK` конкретного Redis message ID |
+| Повторная обработка DB side effect | Нужна идемпотентность | Нужна идемпотентность |

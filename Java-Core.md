@@ -341,6 +341,11 @@ call(b); // int
 2. Вызов `wait()` освобождает монитор и переводит поток в ожидание.
 3. Вызов `notify()` пробуждает один ожидающий поток.
 4. Вызов `notifyAll()` пробуждает все ожидающие потоки.
+5. `wait/notify/notifyAll` допустимы только при владении монитором того же объекта, иначе будет `IllegalMonitorStateException`.
+6. `notify()` монитор не отпускает: его освобождает выход из `synchronized`.
+7. Условие ожидания проверяется в цикле `while`, а не в `if`.
+
+Подробно: Java-(Asynchronous-Programming) → «wait(), notify() и notifyAll()».
 
 # Marker interfaces
 ## Что такое marker interface
@@ -959,11 +964,98 @@ System.out.println(map.size());
  */
 ```
 
+**_Follow-up для HashSet:_** `HashSet` использует `HashMap`, а `HashMap` сохраняет hash, вычисленный при вставке. Если после `add()` меняется поле, участвующее в `hashCode()`, новая операция ищет запись по новому hash, а старая запись остаётся с прежним сохранённым hash.
+
+```java
+User user = new User();
+user.setId(1L); // equals/hashCode зависят только от id
+Set<User> users = new HashSet<>();
+users.add(user);
+user.setId(2L);
+
+System.out.println(users.contains(user)); // false
+System.out.println(users.add(user));      // true
+System.out.println(users.size());         // 2
+System.out.println(users.remove(user));   // true
+System.out.println(users.size());         // 1
+System.out.println(users.contains(user)); // false
+```
+
+Две записи до `remove()` могут ссылаться **на тот же самый Java-объект**. `remove(user)` удалит новую запись, добавленную уже с hash от `id = 2`, а первоначальная запись станет недоступной через обычный `contains/remove` с текущим `id`. Поэтому поля, участвующие в `equals/hashCode`, нельзя изменять, пока объект находится в hash-based коллекции. Исправление — immutable key либо корректная последовательность remove → mutate → add до нарушения инварианта.
+
+#### Количество объектов ≠ количество записей в `HashSet`
+
+При `set.add(user)` в Java **не создаётся копия объекта** `user`. `HashSet` хранит ключ-ссылку на уже существующий объект в backing `HashMap`. Каждый элемент представлен записью (`HashMap.Node`) с сохранённым при вставке `hash`, `key` (reference на объект), служебным `value` и ссылкой `next`.
+
+Сценарий с изменением ключа после `add()` разобран выше: две записи `HashMap.Node` при этом ссылаются на **один и тот же** объект — копии `User` не создаётся.
+
+**Память:** если один `User` условно занимает 1 KiB, то десять записей, указывающих на *один и тот же экземпляр*, занимали бы примерно `1 KiB + 10 × размер HashMap.Node + backing array / HashSet overhead`, **а не 10 KiB под объекты User**. Например, обычный `Node` может занимать около 32 байт на типичной 64-bit HotSpot JVM с compressed references, но это не гарантированный размер: он зависит от object header, alignment и конфигурации JVM. При создании десяти независимых `new User(...)` память под User-объекты уже примерно десятикратная.
+
+Повторный `add()` той же ссылки при неизменном `hashCode()` возвращает `false` и новую запись не создаёт. Несколько записей с одной ссылкой появляются только при изменении состояния, влияющего на `hashCode()`, между вставками, и это не штатный режим работы `HashSet`.
+
+**Практический вывод:** различать идентичность объекта (`a == b`), логическое равенство (`a.equals(b)`), количество `HashMap.Node` и расход Heap на объекты, ссылки и внутренние массивы коллекций; `HashMap` и `HashSet` не копируют ключевой объект при добавлении.
+
 ### Отличие HashMap
 #### WeakHashMap
 Хранит слабые ссылки на ключи. Т.е. запись в WeakHashMap будет автоматически удалена, когда на ее ключ не останется сильных ссылок.
 
 **_Типичный сценарий применения:_** кеши и вспомогательные структуры, не удерживающие ключи от сборки мусора.
+
+##### WeakHashMap: weak keys, strong values
+
+`HashMap<K,V>` обычно удерживает и ключи, и значения через **strong references**. `WeakHashMap<K,V>` хранит **ключи через weak references**, а **значения — через strong references**. Если на ключ **вне WeakHashMap** не осталось strong references, GC вправе собрать ключ; запись затем удалится, и значение перестанет удерживаться этой записью. Это не мгновенная TTL/eviction: время зависит от GC и обслуживания внутренних очередей ссылок.
+
+```java
+Map<Object, String> cache = new WeakHashMap<>();
+Object key = new Object();
+cache.put(key, "metadata");
+key = null; // нет strong reference на ключ вне map
+// В будущем GC может очистить ключ, а map — удалить entry.
+// Нельзя предсказывать конкретное время удаления.
+```
+
+**Для чего:** дополнительные metadata/association для объектов, жизненный цикл которых определяется другими владельцами, а кеш не должен удерживать их специально.
+
+**Практический use case — вспомогательная диагностика плагинов (key = реальный ClassLoader, НЕ ID):**
+
+```java
+final class PluginDiagnostics {
+    // Несколько потоков могут обращаться к диагностике.
+    private final Map<ClassLoader, String> pluginNames =
+        Collections.synchronizedMap(new WeakHashMap<>());
+
+    void register(ClassLoader loader, String name) {
+        pluginNames.put(loader, name);
+    }
+
+    String findName(ClassLoader loader) {
+        return pluginNames.get(loader);
+    }
+}
+
+// При загрузке плагина:
+ClassLoader loader = createPluginClassLoader();
+pluginManager.activate(loader); // другой компонент владеет loader, strong reference
+diagnostics.register(loader, "billing-plugin");
+
+// При выгрузке плагина:
+pluginManager.deactivate(loader); // освобождает собственную strong reference
+// ... закрыть ресурсы/остановить потоки плагина и убрать все иные strong references ...
+loader = null;
+// Теперь GC МОЖЕТ собрать ClassLoader, а WeakHashMap затем удалить запись.
+// Никакой гарантии, что это произойдёт немедленно, нет.
+```
+
+**Почему полезно:** вспомогательный кеш не мешает GC выгрузить plugin ClassLoader после того, как настоящий владелец завершил lifecycle. Значение здесь — `String`, **не ссылающееся на ClassLoader**; иначе weak key может удерживаться через сильную ссылку значения. Для обязательного освобождения ресурсов/реестров предпочтительна явная очистка при unload, а не ожидание GC. `WeakHashMap` — не замена управлению lifecycle.
+
+**Почему не `WeakHashMap<Long, User>` для обычного кеша по ID:** ключи `Long`/`String` могут создаваться на каждый запрос, становиться weakly reachable и исчезать из кеша непредсказуемо; интернированные/долго удерживаемые ключи, напротив, могут не исчезнуть вообще. Если нужен cache по бизнес-ID, лучше управлять временем/размером/инвалидацией (`Caffeine`, Redis, TTL), а не GC reachability.
+
+**Важное:** `WeakHashMap` хранит ключи weakly, значения strongly и **не thread-safe** (в отличие от `ConcurrentHashMap`); `Collections.synchronizedMap(...)` — один из способов обеспечить внешнюю синхронизацию. Итерацию по обёрнутой map тоже следует синхронизировать вручную.
+
+**Неочевидные ловушки:**
+- `WeakHashMap<String, Class<?>>` ослабляет `String`-ключи, **а не `Class<?>`-значения**. Value может по-прежнему удерживать ClassLoader и метаданные класса в Metaspace.
+- Если значение прямо или косвенно strongly ссылается на собственный ключ, цепочка `map → value → key` удерживает ключ, и weak-key eviction не сработает.
+- Если нужна явная управляемая выгрузка плагинов, предпочтительно удалять кешированные классы и закрывать ресурсы на `unload`, очищать `ThreadLocal`, callbacks/threads. `WeakReference<Class<?>>` можно рассмотреть при корректной модели владения, но это не замена lifecycle cleanup.
 
 #### IdentityHashMap
 При сравнении элементов используется сравнение ссылок, а не значений (то есть через `==`, а не через `equals()`). Хеш-код формируется при помощи метода System.identityHashCode(Object).
@@ -1376,6 +1468,103 @@ Comparator<User> byAgeDesc = Comparator.comparingInt(User::getAge).reversed();
 
 Реализация Deque, с точки зрения реализации напоминает ArrayList.
 
+# Big O: Time Complexity и Space Complexity
+
+**Time Complexity** — асимптотический рост количества выполняемых операций по мере увеличения размера входных данных `n`; **Space Complexity** — асимптотический рост объёма используемой памяти. На практике отдельно оговаривать **auxiliary space** (дополнительная память сверх входных данных) и **total space** (с учётом входных данных), если вопрос неоднозначен. Сложность конкретных коллекций приведена в разделах ArrayList и LinkedList.
+
+- Если оценивается *auxiliary space*, учитываем **новые массивы, коллекции, объекты и call stack рекурсии**, но не приплюсовываем входной массив как дополнительно выделенный методом.
+- Число вложенных циклов **не задаёт** Space Complexity. Цикл может потреблять `O(1)` памяти, если только меняет счётчики, и `O(n)` памяти, если накапливает результаты.
+
+## Таблица основных классов сложности
+
+| Big O | Интуиция / типичный пример |
+|---|---|
+| `O(1)` | Постоянное количество действий или доп. переменных; доступ к `array[i]` |
+| `O(log n)` | Уменьшаем область поиска в несколько раз: binary search |
+| `O(n)` | Один проход по `n` элементам |
+| `O(n log n)` | Например, merge sort по времени |
+| `O(n²)` | Попарное сравнение всех элементов |
+| `O(2^n)` | Например, наивное рекурсивное решение ряда задач перебора |
+| `O(n!)` | Перебор всех перестановок `n` элементов |
+
+## Пример: countPairs
+
+```java
+public int countPairs(int[] numbers) {
+    int count = 0;
+    for (int i = 0; i < numbers.length; i++) {
+        for (int j = i + 1; j < numbers.length; j++) {
+            if (numbers[i] == numbers[j]) count++;
+        }
+    }
+    return count;
+}
+```
+
+- Сравнений: `(n - 1) + (n - 2) + ... + 1 = n(n - 1)/2` → **Time `O(n²)`**. Начало внутреннего цикла с `i + 1` уменьшает число сравнений, но не меняет асимптотику.
+- Дополнительная память: только `count`, `i`, `j` → **Auxiliary Space `O(1)`**. Сам входной массив не создаётся методом.
+- Метод считает **число равных пар**, а не число значений, у которых существуют дубликаты: для `[5, 5, 5]` вернёт `3`.
+- Не путать вложенные циклы с вложенным выделением памяти: **Time и Space считаются независимо**.
+- При рекурсии учитывать call stack (например, глубина `n` → `O(n)` дополнительной памяти). Аллокация массива длины `n` → `O(n)` дополнительной памяти.
+
+Для сравнения: подход через `HashMap` частот обычно даёт `O(n)` expected time и до `O(n)` auxiliary space (выигрыш по времени достигается за счёт памяти).
+
+## Auxiliary space: примеры
+
+**Пример 1: одинаковое линейное время, разная дополнительная память**
+
+```java
+// Time O(n), Auxiliary Space O(1): меняем входной массив на месте.
+public void doubleInPlace(int[] numbers) {
+    for (int i = 0; i < numbers.length; i++) {
+        numbers[i] *= 2;
+    }
+}
+
+// Time O(n), Auxiliary Space O(n): создаём НОВЫЙ массив длины n.
+public int[] doubleValues(int[] numbers) {
+    int[] result = new int[numbers.length];
+    for (int i = 0; i < numbers.length; i++) {
+        result[i] = numbers[i] * 2;
+    }
+    return result;
+}
+```
+
+Во втором случае `result` занимает `O(n)` дополнительной памяти, **даже если метод лишь один раз обходит вход**. Возврат массива не обнуляет стоимость выделения памяти. Если выходной массив условно относят к output, а не к auxiliary space, это нужно оговорить явно; в этом разделе он считается дополнительной памятью.
+
+**Пример 2: вложенные циклы без дополнительных коллекций**
+
+```java
+int count = 0;
+for (int i = 0; i < n; i++) {
+    for (int j = i + 1; j < n; j++) {
+        count++;
+    }
+}
+// Time O(n²), Auxiliary Space O(1)
+```
+
+**Пример 3: рекурсия**
+
+```java
+void countdown(int n) {
+    if (n == 0) return;
+    countdown(n - 1);
+}
+// Time O(n), Auxiliary Space O(n) из-за глубины call stack.
+```
+
+В Java компилятор/JVM **не гарантируют tail-call optimization**: такой код нельзя считать `O(1)` по stack space.
+
+| Паттерн | Time | Auxiliary Space |
+|---|---|---|
+| Один цикл, только счётчики | `O(n)` | `O(1)` |
+| Один цикл, новый массив длины `n` | `O(n)` | `O(n)` |
+| Два вложенных цикла, только счётчики | `O(n²)` | `O(1)` |
+| Линейная рекурсия глубины `n` | `O(n)` | `O(n)` |
+| HashMap частот по `n` элементам | `O(n)` expected | `O(n)` worst-case space |
+
 # Контракт equals и hashCode, == vs equals
 Если хеш-коды разные, то и объекты гарантированно разные, если хеш-коды равны, то объекты могут быть разными (допустимы коллизии).
 `equals()` сравнивает состояние объектов, а `==` сравнивает ссылки:
@@ -1476,6 +1665,69 @@ Unchecked исключения являются потомками `RuntimeExcep
 1. `NullPointerException`
 2. `IllegalArgumentException`
 3. `IllegalStateException`
+
+## `finally`: что происходит при `return` и неперехваченном исключении
+
+Блок `finally` в обычном выполнении срабатывает при выходе из `try` или `catch`, в том числе через `return` или `throw`. Отсутствие подходящего `catch` **не отменяет** `finally` — исключение передаётся вызывающему коду **после** выполнения `finally`.
+
+```java
+static void demo() {
+    try {
+        System.out.println("A");
+        throw new IllegalStateException("failed");
+    } finally {
+        System.out.println("B");
+    }
+}
+// Выводит A, B, затем исключение выходит из demo().
+```
+
+`return` в `catch` тоже не мешает выполнению `finally`:
+
+```java
+static void demoCatchReturn() {
+    try {
+        System.out.println("A");
+        throw new RuntimeException();
+    } catch (RuntimeException e) {
+        System.out.println("B");
+        return;
+    } finally {
+        System.out.println("C");
+    }
+}
+// A, B, C
+```
+
+Значение, возвращаемое из `try`, вычисляется до `finally`; `finally` без собственного `return` не меняет уже вычисленный примитив, но может изменить состояние возвращаемого изменяемого объекта.
+
+**Опасный случай:** `return` из самого `finally` заменяет результат предшествующего `return` **и подавляет выбрасываемое исключение** независимо от его типа (checked / unchecked / `Error`):
+
+```java
+static int calculate() {
+    try {
+        return 10;
+    } finally {
+        return 20; // результат 20
+    }
+}
+
+static int dangerous() throws java.io.IOException {
+    try {
+        throw new java.io.IOException("File failed");
+    } finally {
+        return 20; // исключение IOException НЕ выйдет из метода
+    }
+}
+```
+
+Поэтому **не делать `return`, `throw`, `break` или `continue` в `finally` без очень веских причин**: можно перезаписать исходное завершение и потерять настоящую причину сбоя.
+
+`finally` **не гарантирован**, когда управление вообще не выходит из `try` (например, бесконечный цикл), а также при завершении JVM/процесса (`System.exit`, `Runtime.halt`, `SIGKILL`, падение процесса, отключение питания). В обычном потоке управления он исполняется.
+
+Для закрытия `AutoCloseable` использовать **try-with-resources** (см. раздел о try-with-resources в JVM.md). Отличать подавление исходного исключения через `return` в `finally` от специальных **suppressed exceptions** в try-with-resources (`Throwable.getSuppressed()`), когда ошибка закрытия ресурса прикрепляется к основной ошибке.
+
+Спецификация: JLS §14.20.2 (выполнение `try-finally`).
 
 # Сериализация
 Стандартная Java serialization позволяет превратить объект в поток байтов и затем восстановить его.
@@ -1824,6 +2076,47 @@ Stream.of(1, 2, 3, 4, 5, 6)
 Stream.of(1, 2, 3, 4, 5, 6)
       .skip(4)
 ```
+### Pipeline: ленивые операции и поэлементная обработка
+
+```java
+List<Integer> numbers = List.of(1, 2, 3, 4, 5);
+
+Stream<Integer> stream = numbers.stream()
+    .filter(n -> {
+        System.out.println("filter: " + n);
+        return n % 2 == 0;
+    })
+    .map(n -> {
+        System.out.println("map: " + n);
+        return n * 10;
+    });
+
+System.out.println("Before");
+List<Integer> result = stream.toList();
+System.out.println(result);
+```
+
+**Результат последовательного pipeline в этом примере:**
+
+```text
+Before
+filter: 1
+filter: 2
+map: 2
+filter: 3
+filter: 4
+map: 4
+filter: 5
+[20, 40]
+```
+
+`Stream.toList()` доступен с Java 16; для ранних версий используется `collect(Collectors.toList())`.
+
+- `filter(...)` и `map(...)` — **intermediate/lazy operations**: они формируют pipeline, а не немедленно обрабатывают элементы. `toList()` — **terminal operation**, запускает выполнение.
+- У `filter(n -> n % 2 == 0)` результат лямбды типа `boolean`, но **это не новый элемент Stream**: `true` оставляет исходный `Integer n`, `false` отбрасывает его. Поэтому в `map` попадают `2` и `4`, а не `true` и `false`.
+- В этом простом **sequential** pipeline каждый элемент проходит всю цепочку stateless-операций до перехода к следующему (вертикальная обработка): `filter(2)` сразу сопровождается `map(2)` до `filter(3)`.
+- **Не обобщать** такой точный порядок логов на любой Stream: `sorted()` и другие stateful intermediate operations могут требовать буферизации, `parallel()` меняет порядок выполнения, а некоторые оптимизации могут устранять побочные эффекты intermediate operations. В production избегать зависимости бизнес-логики от `println`/side effects внутри `filter`/`map`.
+
 ## Завершающие операции Stream
 1. toList - преобразует стрим в список:
 ```java
@@ -2020,6 +2313,19 @@ public static <T extends Number> double sum(List<T> numbers) {
 
 `List<? extends Number>` можно читать как источник Number, но нельзя безопасно добавлять туда новые значения, кроме `null`. `List<? super Integer>` можно использовать как приёмник Integer.
 
+- **`? extends T` (producer)**: можно безопасно читать элементы как `T`, но нельзя добавлять ненулевые значения `T`. Фактический тип может оказаться более узким: `List<? extends Number>` может ссылаться на `List<Integer>` **или** `List<Double>`. Даже `add(10)` нельзя, потому что это мог бы быть `List<Double>`. `add(null)` допустим.
+- **`? super T` (consumer)**: можно добавлять значения типа `T` и его подтипов, но при чтении гарантирован только `Object`. `List<? super Integer>` может оказаться `List<Integer>`, `List<Number>` или `List<Object>`.
+
+```java
+List<? extends Number> numbers = new ArrayList<Integer>();
+List<? super Integer> integers = new ArrayList<Number>();
+
+numbers.add(10);           // НЕ компилируется
+Number n = numbers.get(0); // компилируется
+integers.add(10);          // компилируется
+Integer i = integers.get(0); // НЕ компилируется: результат только Object
+```
+
 ## PECS
 PECS расшифровывается как Producer Extends, Consumer Super:
 - если структура производит значения, следует использовать `? extends`;
@@ -2033,6 +2339,10 @@ public static void copy(List<? extends Number> source, List<? super Number> targ
     }
 }
 ```
+
+Вызов `copy(List.of(1, 2, 3), new ArrayList<Object>())` компилируется: элементы `source` читаются как `Number`, а `List<Object>` подходит под `List<? super Number>`, так как её элементный тип — `Number` или надтип (`Object`). При этом `copy(List.of(1, 2, 3), new ArrayList<Integer>())` **не скомпилируется**: `List<Integer>` не является `List<? super Number>`.
+
+**Важно:** `List<Integer>` **не** является подтипом `List<Number>` — Java generics инвариантны. Wildcards позволяют выразить нужную направленность совместимости, а не делают generic-типы ковариантными или контравариантными автоматически.
 
 **Как итог:**
 * `extends` удобно для чтения;

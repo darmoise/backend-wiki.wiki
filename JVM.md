@@ -61,29 +61,38 @@ TLAB позволяет ускорить работу с Heap:
 Когда используется | Если TLAB выключен (`-XX:-UseTLAB`) | По умолчанию: JVM выделяет TLAB автоматически
 
 ## Off-heap memory
-Это память вне кучи (Heap) не управляемая напрямую JVM, что позволяет  миновать ограничения GC (нет пауз из-за большого количества мелких объектов).
+Off-heap — память вне Java Heap. Не всё, что находится вне Heap, является Direct Memory. Часть этой памяти выделяется и учитывается самой JVM, часть — JDK/native libraries и сторонними библиотеками.
+
+**Native Memory** — широкое понятие, куда входят thread stacks, Metaspace, JIT Code Cache, внутренние структуры GC/JVM, а также native allocations библиотек и direct buffers.
+
+**Direct Memory** — один из способов работы с памятью вне Heap, чаще всего через `ByteBuffer.allocateDirect()` и связанные API. То есть **Direct Memory является частью Native Memory, но не наоборот**.
 
 ### Direct memory
-Это память, предназначенная для нативных вызовов (обычно C/C++).
-В Java чаще всего с ней работают через `DirectByteBuffer`:
 ```java
-ByteBuffer buffer = ByteBuffer.allocateDirect(1024); // буфер не живёт в Heap — его память выделена в native memory (через malloc).
+ByteBuffer heapBuffer = ByteBuffer.allocate(1024);
+ByteBuffer directBuffer = ByteBuffer.allocateDirect(1024);
 ```
 
-Размер Direct Memory можно изменить при помощи флага `-XX:MaxDirectMemorySize`, стандартный размер в Java 11/Java 17/Java 21 в Linux (64-bit) равен значению `-Xmx`. 
+В первом случае данные буфера находятся в Java Heap. Во втором сам Java-объект `DirectByteBuffer` находится в Heap, а основной блок данных — в native/off-heap memory. Именно из-за этого можно иметь небольшой used heap и при этом большое потребление памяти Java-процессом.
 
-**Direct Memory** позволяет:
-1. миновать ограничения GC (нет пауз из-за большого количества мелких объектов);
-2. работать с нативный библиотеками через JNI, Zero-Copy, Direct IO;
-3. оптимизировать I/O и сетевые операции (используется в kafka, netty, ignite), позволяя получить низкоуровневый доступ к данным без лишнего копирования.
+**Зачем нужен direct buffer:** при некоторых I/O операциях нативный код может обращаться к данным без промежуточного копирования из heap в native buffer. Это может улучшать throughput и снижать копирование, но не гарантирует zero-copy для любого вызова. Создание direct buffer обычно дороже создания обычного heap buffer. Direct buffers активно используют сетевые и I/O библиотеки (Netty, Kafka, Ignite), а вынос больших объёмов данных за пределы Heap уменьшает число объектов, которые приходится обходить GC.
 
-Однако, из-за того, что GC не управляет этой памятью напрямую, и если такую память удерживать слишком долго или неправильно освобождать, то можно получить утечку памяти или исчерпание direct memory, что приведет к `OutOfMemoryError: Direct buffer memory`.
+**Жизненный цикл:** GC не сканирует содержимое native allocation как обычный Java heap, но Java-обёртка всё равно находится под контролем GC. В обычной реализации HotSpot освобождение памяти direct buffer связано с недостижимостью Java-объекта и механизмом `Cleaner`. Если обёртка продолжает удерживаться, native allocation тоже может удерживаться. Сторонние библиотеки, например Netty, могут использовать собственные memory pools и reference counting — там нужно отдельно проверять `release()` и метрики allocator'а.
+
+Если флаг `-XX:MaxDirectMemorySize` не задан, по умолчанию лимит примерно равен максимальному размеру heap (`-Xmx`); это верно для Java 11/17/21 на Linux (64-bit). Лимит `-XX:MaxDirectMemorySize` относится к определённым direct buffer allocations, **но не ограничивает всю native memory Java-процесса**. Реальное значение и поведение лучше проверять для конкретного JDK и используемого allocator'а; считать `-Xmx + MaxDirectMemorySize` верхней границей RSS нельзя.
+
+**Важное различие ошибок:**
+1. `OutOfMemoryError: Direct buffer memory` (в JDK 13+ сообщение `Cannot reserve ... bytes of direct buffer memory`): JVM не удалось зарезервировать direct buffer, например из-за лимита или отсутствия ресурсов;
+2. `OutOfMemoryError: Java heap space` — проблема с Java Heap;
+3. `OOMKilled` / exit code 137 в Kubernetes — процесс был убит извне, например из-за memory cgroup limit. Heap при этом может быть свободен.
+
+Итого: **Direct Memory — off-heap, но off-heap/native memory не ограничивается direct buffers**.
 
 #### Отличия от on-heap memory
 Параметр | Heap | Off-Heap / Direct
 -- | -- | --
 Где хранится | Управляется GC в куче | В native memory (вне Heap)
-Управление памятью | Автоматическое (GC) | Явное или полуавтоматическое
+Управление памятью | Автоматическое (GC) | Зависит от механизма: для direct buffers обычно Java wrapper + `Cleaner`, для native libraries собственный lifecycle (`malloc/free`), для Netty allocator и reference counting
 Доступ | Через обычные объекты | Через ByteBuffer, JNI и т.п.
 Скорость доступа | Обычно быстрее за счёт обычных объектных обращений | Обычно медленнее на одиночных обращениях из за JNI и барьеров, но выгоднее при zero copy и I/O
 Подвержено утечкам | Маловероятно, если на объект больше нет ссылок | Выше, так как GC не управляет этой памятью напрямую
@@ -317,6 +326,54 @@ class Counter {
 ```
 
 Для счётчиков в таком случае следует использовать `AtomicInteger`, `LongAdder` или синхронизацию.
+
+### `volatile` публикует предшествующие записи: `happens-before` на примере
+
+```java
+class SharedState {
+    int value = 0;
+    volatile boolean ready = false;
+}
+```
+
+**Вариант A — правильный порядок записи данных и флага:**
+
+```java
+// Thread A
+state.value = 42;   // обычная запись
+state.ready = true;  // volatile write
+
+// Thread B
+while (!state.ready) { } // volatile read
+System.out.println(state.value); // гарантированно 42
+```
+
+При условии отсутствия других записей в `value` и `ready` и выхода B из цикла:
+
+1. В A `value = 42` **happens-before** `ready = true` по **program order**;
+2. `volatile write` `ready = true` **synchronizes-with** последующим `volatile read` того же поля, увидевшим это значение;
+3. В B чтение `ready` **happens-before** чтения `value` по **program order**;
+4. По **transitivity** запись `value = 42` happens-before чтения `value` в B, поэтому B обязан увидеть `42`.
+
+Поле `value` **не обязано быть volatile**: публикация сделана через `ready`. `volatile` даёт visibility и ordering, но **не взаимное исключение** и не атомарность составных операций вроде `count++`.
+
+**Вариант B — флаг устанавливается слишком рано:**
+
+```java
+// Thread A
+state.ready = true; // volatile write
+state.value = 42;  // обычная запись ПОСЛЕ флага
+
+// Thread B
+while (!state.ready) { }
+System.out.println(state.value); // возможно 0 или 42
+```
+
+Здесь volatile write на `ready` **не публикует** следующую за ним обычную запись `value = 42`: отсутствует необходимое `happens-before` между этой записью и чтением `value` в B. B может увидеть `ready == true`, когда `value` ещё равен `0` (или не иметь гарантии видимости уже выполненной обычной записи). **«Не гарантированно видно» ≠ «гарантированно не видно».**
+
+**Важно:** `happens-before` — отношение гарантий JMM, а не «раньше по часам». Отсутствие `happens-before` не означает, что запись обязательно будет невидима: оно означает, что видимость не гарантируется.
+
+Спецификация: JLS §17.4.5 Happens-before Order.
 
 ## Reordering и memory ordering
 JMM следует принципу **as if serial** (как если бы программа выполнялась последовательно), т.е. разрешает JVM и CPU переупорядочивать инструкции, если это не меняет поведение в рамках одного потока.
@@ -1226,7 +1283,11 @@ JIT делает оптимизации на основе предположен
 Файлы, сокеты, JDBC-подключения, `ResultSet` и `PreparedStatement`. Происходит если не вызывать `close()`, для решения этой проблемы был создан `try-with-resources`.
 
 ### Off-Heap / JNI
-Вне кучи (direct memory, JNI, библиотеки типа Netty, Kafka, Ignite) объекты создаются вручную и GC про них не знает. Если не вызвать `free()`, release() или не освободить `DirectByteBuffer`, то память будет утекать до `OutOfMemoryError: Direct buffer memory`.
+Утечки бывают не только в Java Heap. Память могут удерживать direct buffers, JNI/native libraries, memory pools, Metaspace и другие структуры. Но механизмы управления у них разные: обычный `DirectByteBuffer` связан с Java wrapper и `Cleaner`, Netty может использовать reference counting, JNI/C/C++ код — собственные `malloc/free` или `mmap/munmap`.
+
+При native memory leak мы не обязаны получить Java `OutOfMemoryError: Direct buffer memory`. Процесс может продолжать работать с почти пустым Heap, но RSS будет расти, пока контейнер не получит `OOMKilled`.
+
+**Главное:** `Heap не растёт` не означает `память процесса не растёт`, а `NMT не растёт` не означает `native memory не растёт`.
 
 ### Типичные виды OutOfMemoryError
 `OutOfMemoryError` представляет собой не одну ошибку, а целое семейство ситуаций, в которых JVM или связанная с ней native memory больше не может выделить память.
@@ -1238,21 +1299,16 @@ JIT делает оптимизации на основе предположен
 4. `OutOfMemoryError: Direct buffer memory` (`Direct buffer memory` обычно связан с off-heap буферами, `ByteBuffer.allocateDirect()`, Netty или другими native библиотеками);
 5. `OutOfMemoryError: unable to create new native thread` (не всегда означает нехватку heap, причина может быть в лимите ОС, слишком большом числе потоков или слишком большом `-Xss`, из за чего на новые стеки не хватает памяти процесса)
 
-### Как лечить
-1. Снимаем 2-3 heap dump (флаги `-XX:+HeapDumpOnOutOfMemoryError ` и `-XX:HeapDumpPath=/path/dumps`), чтобы понять, что именно растет.
-2. Проводим анализ через Eclipse MAT/VisualVM.
-3. Делаем срез без дампа (быстрое ориентирование).
-4. Проверяем off-heap (direct/native)
-   * Включаем Native Memory Tracking:
-     
-     ``
-     -XX:NativeMemoryTracking=summary
-     jcmd <pid> VM.native_memory summary
-     ``
+### Как диагностировать OOM в production
 
-     и смотрим разделы Java Heap/Class (Metaspace)/Code/Thread/Internal/GC/Compiler/Native Memory.
-   * Если растёт Direct buffer memory: проверяем `-XX:MaxDirectMemorySize` и места, где используют `ByteBuffer.allocateDirect()` / пулы Netty;
-   * Для проблем с ClassLoader смотрим рост Metaspace.
+1. Сначала уточнить **что именно произошло**: `Java heap space`, `Metaspace`, direct buffer OOME, `unable to create new native thread` или `OOMKilled` от контейнера. Это разные ветки диагностики;
+2. Если растёт Heap after GC — проверить GC logs, allocation rate, caches, queues, `ThreadLocal`, при необходимости снять heap dump и открыть MAT. Для этого включить автоматический dump при OOM: `-XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath=/path/dumps`; анализ в Eclipse MAT или VisualVM;
+3. Если Heap стабилен, а память контейнера растёт — сравнить cgroup memory (`memory.current`, `memory.stat`) с RSS/PSS Java-процесса (`/proc/<pid>/smaps_rollup`);
+4. Если растёт RSS Java-процесса — посмотреть NMT (`VM.native_memory summary.diff`), Direct Buffer Pool (`-XX:MaxDirectMemorySize` и места использования `ByteBuffer.allocateDirect()`), Metaspace, Thread count, Netty allocator и native libraries. NMT нужно включить при старте (`-XX:NativeMemoryTracking=summary`), затем `jcmd <pid> VM.native_memory summary`;
+5. Если NMT стабилен — это не значит, что native memory не растёт. NMT не учитывает все сторонние native allocations, а RSS может расти из-за JNI, сторонних allocator'ов и fragmentation;
+6. Сначала стабилизировать сервис (rollback, ограничение нагрузки, временный workaround), затем собрать evidence и найти root cause. Увеличивать `-Xmx` или container memory limit без проверки источника роста опасно.
+
+**Запомнить:** `-Xmx` ограничивает heap, `MaxDirectMemorySize` — определённые direct buffers, а container memory limit учитывает гораздо больше памяти. `reserved/committed` NMT нельзя напрямую приравнивать к RSS.
 
 # Анализ и профилирование JVM
 ## Thread Dump — анализ зависаний и deadlock

@@ -314,6 +314,23 @@ Redis часто используют как кэш, но во время инц
 5. Redis используется одновременно как кэш, lock manager и очередь без изоляции;
 6. приложение делает слишком много round-trip вместо pipeline или Lua там, где нужна атомарность.
 
+# JVM OOMKilled в Kubernetes при свободном Heap
+
+**_Сценарий:_** Java 21, `-Xmx1g`, memory limit контейнера 2GiB. Heap after GC: около 400 MB. Thread count стабилен, Full GC нет. Но память контейнера растёт до лимита, после чего Kubernetes показывает `OOMKilled`, exit code 137.
+
+**_Порядок диагностики:_**
+1. Уточнить, что растёт: конкретный контейнер, весь Pod или RSS Java PID. Не предполагаем, что все три значения одинаковые;
+2. Проверить `kubectl describe pod`, status `lastState.terminated`, memory limit, события и `kubectl logs --previous`. Exit code 137 означает SIGKILL, а `OOMKilled` в status помогает связать его с memory pressure;
+3. Для cgroup v2 посмотреть `memory.current`, `memory.max`, `memory.events`, `memory.stat` (`anon`, `file`, `shmem`, `slab`, `sock`). Если растёт `file`, проверять page cache/tmpfs, а не сразу искать Java memory leak;
+4. Найти Java PID и проверить RSS/PSS (`/proc/<pid>/smaps_rollup`), наличие других процессов в контейнере. Если RSS Java PID стабилен, причина роста cgroup может быть вне Java;
+5. Если RSS Java PID растёт, а Heap стабилен: сравнить NMT, direct buffer pool, Netty allocator, threads, Metaspace, JIT Code Cache и native libraries;
+6. Если NMT `summary.diff` стабилен, не закрывать расследование. NMT не видит все сторонние native allocations. Подозревать JNI, сторонний allocator, fragmentation; использовать OS tools и native profiling с учётом overhead;
+7. Зафиксировать гипотезу, подтверждающую метрику и безопасное стабилизирующее действие. После устранения: добавить мониторинг и regression test.
+
+**_Как отвечать интервьюеру:_** «Heap здесь не объясняет всё потребление памяти. Сначала разделю container accounting и память конкретного Java-процесса, затем JVM heap, HotSpot-tracked native memory и сторонние allocations. Ровный NMT не доказывает отсутствия native leak. Сравню `memory.stat`, RSS/PSS, buffer pool и allocator metrics, затем буду локализовать источник».
+
+**_Типичная ошибка:_** сказать «Heap свободен, NMT стабилен, значит JVM ни при чём». Это преждевременный вывод.
+
 # Если pod жив, но сервис недоступен
 
 Ситуация, когда pod жив, но сервис фактически не отвечает, часто связана с тем, что process еще работает, но полезная работа невозможна.

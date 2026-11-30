@@ -101,97 +101,13 @@ public Order createOrder(OrderRequest request) {
 }
 ```
 
-```sql
-CREATE TABLE outbox (
-    id          UUID PRIMARY KEY,
-    event_type  VARCHAR(255),
-    payload     JSONB,
-    created_at  TIMESTAMP,
-    sent        BOOLEAN DEFAULT FALSE
-);
-```
-
 Отдельный процесс читает `outbox` и отправляет в Kafka. Это дает гарантию, что если транзакция прошла, и заказ, и событие в базе; если упала — ни того, ни другого. 
 Атомарность через обычную ACID-транзакцию.
 
-### Debezium (Change Data Capture)
-**Debezium** представляет собой инструмент для CDC: отслеживает изменения в базе данных и автоматически отправляет их в Kafka.
-
-```
-PostgreSQL (INSERT в outbox)
-    -> WAL (журнал изменений)
-    -> Debezium (читает WAL)
-    -> Kafka (топик outbox.events)
-    -> payment-service (consumer)
-```
-
-**Преимущества перед шедулером (polling):**
-- Минимальная задержка (миллисекунды вместо интервала опроса)
-- Нет нагрузки на базу от постоянных SELECT-запросов
-- Не нужен флаг `sent`: Debezium отслеживает позицию в WAL, как Kafka consumer отслеживает offset
-
-По сути Debezium превращает базу данных в источник событий.
+Общая концепция (dual write, структура таблицы, polling и CDC, идемпотентность): [System-Design: Transactional outbox](https://github.com/darmoise/backend-wiki/wiki/System-Design#transactional-outbox). Реализация на PostgreSQL и Kafka (FOR UPDATE SKIP LOCKED, статусы, Debezium): [Kafka: Transactional Outbox](https://github.com/darmoise/backend-wiki/wiki/Kafka#transactional-outbox).
 
 ## SAGA
-Цепочка локальных транзакций для сложных бизнес-процессов, затрагивающих несколько микросервисов; каждый шаг имеет **компенсирующее действие** на случай отката.
-
-| Шаг | Действие | Компенсация |
-|---|---|---|
-| 1 | Создать заказ (PENDING) | Отменить заказ (CANCELLED) |
-| 2 | Списать деньги | Вернуть деньги |
-| 3 | Зарезервировать товар | Снять резерв |
-| 4 | Назначить доставку | Отменить доставку |
-
-Если товара нет на шаге 3, то запускаются компенсации в обратном порядке (вернуть деньги -> отменить заказ).
-
-### Оркестрация
-Центральный координатор (OrderSaga) командует каждым шагом:
-
-```java
-@Component
-public class CreateOrderSaga {
-
-    public void execute(OrderId orderId, Money amount, ProductId productId) {
-        orderService.createOrder(orderId);
-        try {
-            paymentService.charge(orderId, amount);
-            try {
-                warehouseService.reserve(orderId, productId);
-            } catch (OutOfStockException e) {
-                paymentService.refund(orderId);   // компенсация шага 2
-                orderService.cancel(orderId);     // компенсация шага 1
-            }
-        } catch (PaymentException e) {
-            orderService.cancel(orderId);         // компенсация шага 1
-        }
-    }
-}
-```
-
-На практике реализуется через state machine (Axon Framework, Spring State Machine).
-
-### Хореография
-Нет координатора, сервисы реагируют на события друг друга:
-
-```
-order-service:     OrderCreated ->
-payment-service:   (слушает) -> PaymentCharged ->
-warehouse-service: (слушает) -> ItemReserved ->
-delivery-service:  (слушает) -> DeliveryScheduled
-
-warehouse-service: ItemOutOfStock ->
-payment-service:   (слушает) -> PaymentRefunded ->
-order-service:     (слушает) -> OrderCancelled
-```
-
-| | Оркестрация | Хореография |
-|---|---|---|
-| Управление | Центральный координатор | Каждый сервис сам решает |
-| Видимость процесса | Вся логика в одном месте | Размазана по сервисам |
-| Связанность | Оркестратор знает обо всех участниках | Сервисы независимы |
-| Когда выбирать | Сложные процессы (5+ шагов) | Простые цепочки (2-3 шага) |
-
-Важно: SAGA гарантирует **eventual consistency**, а не ACID. Между шагами система находится в промежуточном состоянии, поэтому заказ имеет статус `PENDING`, пока вся цепочка не завершится.
+Aggregate обеспечивает инварианты внутри одной транзакции, а процессы между агрегатами и bounded context'ами согласуются через доменные события и Saga (eventual consistency). Таблица шагов и компенсаций, оркестрация, хореография и гарантии: [System-Design: Распределённые транзакции и Saga](https://github.com/darmoise/backend-wiki/wiki/System-Design#%D1%80%D0%B0%D1%81%D0%BF%D1%80%D0%B5%D0%B4%D0%B5%D0%BB%D1%91%D0%BD%D0%BD%D1%8B%D0%B5-%D1%82%D1%80%D0%B0%D0%BD%D0%B7%D0%B0%D0%BA%D1%86%D0%B8%D0%B8-%D0%B8-saga).
 
 ## Anti-Corruption Layer (ACL)
 Прослойка-переводчик между чужой моделью и своим доменом. Защищает домен от просачивания legacy/внешних структур.
@@ -281,6 +197,8 @@ Read-модель может лежать в другой базе: PostgreSQL �
 
 **Важно:** CQRS не обязательно означает две разные базы.
 Самый простым вариантом будет создать два разных репозитория в одной базе (один для агрегата, другой для VIEW/денормализованной таблицы).
+
+Event Sourcing как способ хранить события вместо состояния и строить проекции: [Axon-Framework: Event Sourcing](https://github.com/darmoise/backend-wiki/wiki/Axon-Framework#event-sourcing--%D1%84%D1%83%D0%BD%D0%B4%D0%B0%D0%BC%D0%B5%D0%BD%D1%82-axon).
 
 ## Domain Service vs Application Service
 ### Domain Service
@@ -372,6 +290,8 @@ public class JpaOrderRepository implements OrderRepository {
 ```
 
 Домен не зависит от JPA, Hibernate, Spring Data. Можно заменить реализацию на jOOQ, R2DBC, или in-memory хранилище для тестов. Это **Dependency Inversion** из SOLID применительно к DDD.
+
+Принцип, на котором это держится: [Design-Principles: Dependency Inversion Principle (принцип инверсии зависимостей)](https://github.com/darmoise/backend-wiki/wiki/Design-Principles#dependency-inversion-principle-%D0%BF%D1%80%D0%B8%D0%BD%D1%86%D0%B8%D0%BF-%D0%B8%D0%BD%D0%B2%D0%B5%D1%80%D1%81%D0%B8%D0%B8-%D0%B7%D0%B0%D0%B2%D0%B8%D1%81%D0%B8%D0%BC%D0%BE%D1%81%D1%82%D0%B5%D0%B9).
 
 ## Ubiquitous Language (единый язык)
 Разработчики и бизнес используют **одни и те же термины** в коде, документации, разговорах.
