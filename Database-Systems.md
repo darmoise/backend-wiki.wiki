@@ -51,6 +51,8 @@ WHERE id = 42 AND version = 7;
 Важно: `BEGIN` сам по себе ещё не фиксирует snapshot для PostgreSQL `REPEATABLE READ`. Фиксация происходит при первом `SELECT`, `UPDATE`, `INSERT` и т.п. (первом statement, не являющемся командой управления транзакцией). `READ COMMITTED` не обещает стабильность чтений в рамках `BEGIN`/`COMMIT`.
 
 ## Уровни изоляции транзакций
+Описание ниже — по SQL-стандарту и классической теории; фактическое поведение PostgreSQL — в таблице выше.
+
 Классически выделяют четыре уровня изоляции:
 
 1. `Read Uncommitted`
@@ -61,10 +63,12 @@ WHERE id = 42 AND version = 7;
 ### `Read Uncommitted`
 Самый слабый уровень изоляции.
 
-Допускает:
+Допускает (по стандарту SQL):
 1. dirty read
 2. non-repeatable read
 3. phantom read
+
+В PostgreSQL этот уровень ведёт себя как Read Committed, dirty read невозможен.
 
 Практически используется редко. Многие популярные СУБД либо не применяют его полноценно, либо внутри все равно не дают настоящих dirty read.
 
@@ -89,7 +93,7 @@ WHERE id = 42 AND version = 7;
 2. non-repeatable read не допускается
 
 Что важно:
-1. поведение относительно phantom read зависит от конкретной СУБД
+1. стандарт SQL допускает phantom read; в PostgreSQL (snapshot isolation) phantom read не возникает, но write skew возможен
 2. snapshot-based реализации могут предотвращать одни аномалии, но оставлять другие, например write skew
 
 Поэтому `Repeatable Read` в стандарте SQL и `Repeatable Read` в конкретной СУБД не всегда тождественны по реальному поведению.
@@ -199,6 +203,18 @@ B: UPDATE users SET balance = 120 WHERE id = 1; COMMIT
 | Read-modify-write одной строки | `SELECT ... FOR UPDATE` в одной транзакции; optimistic version column и retry | Просто `@Transactional` не превращает пару SELECT и UPDATE в атомарную операцию |
 | Кросс-строчный инвариант | `SERIALIZABLE` и retry всей транзакции; подходящая guard row, явные блокировки, ограничения БД | `REPEATABLE READ` не исключает Write Skew |
 | Внешние Redis, Kafka, HTTP side effects | Outbox, идемпотентность, Saga и явная модель consistency | Изоляция PostgreSQL не делает внешние системы частью транзакции БД |
+
+### Самопроверка (Active Recall)
+Отвечать без подсказок, затем сверяться с разделами выше (RC = `READ COMMITTED`, RR = `REPEATABLE READ`):
+
+1. Два SELECT одной строки в одной PostgreSQL транзакции: между ними другой COMMIT. Что вернут при RC (`READ COMMITTED`) и RR (`REPEATABLE READ`)? Почему?
+2. Когда PostgreSQL фиксирует snapshot при RR — на `BEGIN` или первом обычном SQL statement?
+3. В каком уровне PostgreSQL возможен Dirty Read? А почему `READ UNCOMMITTED` не помогает его увидеть?
+4. Почему PostgreSQL RR не допускает Phantom Read, но допускает Write Skew?
+5. Почему `UPDATE balance=balance-100` и `UPDATE balance=900` дают разный результат при гонке?
+6. Для чего SQLSTATE `40001` и что именно нужно повторять после него?
+
+Повторять вопросы через 1, 3, 7, 14, 30, 60 дней. Если ответ «A видит 1000» при RC после COMMIT B, это ошибка чтения условия или времени, но на следующем занятии всё равно нужно повторить snapshot per statement.
 
 ## Snapshot isolation и MVCC
 Во многих современных СУБД конкурентный доступ реализуется не только через блокировки, но и через MVCC, то есть многоверсионность данных.
