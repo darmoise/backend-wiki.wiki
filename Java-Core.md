@@ -1081,6 +1081,8 @@ loader = null;
 3. Не допускает `null` ключи и `null` значения.
 4. Итераторы являются weakly consistent, а не fail fast.
 
+Подробная механика: Java-(Asynchronous-Programming).md, раздел «ConcurrentHashMap».
+
 Подробные низкоуровневые детали удобно рассматривать вместе с темой многопоточности, но базовое отличие от `Hashtable` и `Collections.synchronizedMap()` состоит в более тонкой конкурентной модели и лучшей масштабируемости.
 
 #### Comparable и HashMap
@@ -2076,6 +2078,18 @@ Stream.of(1, 2, 3, 4, 5, 6)
 Stream.of(1, 2, 3, 4, 5, 6)
       .skip(4)
 ```
+9. takeWhile - берёт элементы, пока условие истинно, и останавливается на первом несоответствии (Java 9, сверить с документацией):
+```java
+Stream.of(1, 2, 3, 10, 4, 5)
+      .takeWhile(n -> n < 5) // 1, 2, 3
+```
+10. dropWhile - отбрасывает элементы, пока условие истинно, а с первого несоответствия возвращает весь остаток (Java 9, сверить с документацией):
+```java
+Stream.of(1, 2, 3, 10, 4, 5)
+      .dropWhile(n -> n < 5) // 10, 4, 5
+```
+В отличие от `filter`, обе операции не проверяют остальные элементы после первого несоответствия, поэтому осмысленны для упорядоченных потоков (отсортированные данные, лог по времени). На неупорядоченном потоке результат не определён (сверить с документацией).
+
 ### Pipeline: ленивые операции и поэлементная обработка
 
 ```java
@@ -2179,6 +2193,17 @@ Map<String, Long> userCountByDepartment = users.stream()
     .collect(Collectors.groupingBy(User::getDepartment, Collectors.counting()));
 ```
 
+Другие downstream-коллекторы: `mapping` (преобразовать элемент перед сбором), `summingInt` (сумма):
+```java
+Map<String, Set<String>> emailsByDepartment = users.stream()
+    .collect(Collectors.groupingBy(
+        User::getDepartment,
+        Collectors.mapping(User::getEmail, Collectors.toSet())));
+
+Map<String, Integer> payrollByDepartment = users.stream()
+    .collect(Collectors.groupingBy(User::getDepartment, Collectors.summingInt(User::getSalary)));
+```
+
 ### partitioningBy
 Специальный случай группировки по boolean условию. На выходе всегда две группы: `true` и `false`.
 ```java
@@ -2194,6 +2219,31 @@ String csv = users.stream()
     .collect(Collectors.joining(", "));
 ```
 
+### toMap и дубликаты ключей
+`Collectors.toMap(keyMapper, valueMapper)` при повторе ключа бросает `IllegalStateException: Duplicate key ...` (в сообщении указаны ключ и оба значения). Конфликт разрешается merge-функцией третьим аргументом, а порядок вставки сохраняется, если четвёртым аргументом передать фабрику `LinkedHashMap::new` (по умолчанию возвращается `HashMap`).
+```java
+Map<String, Integer> totalByDepartment = users.stream()
+    .collect(Collectors.toMap(
+        User::getDepartment,
+        User::getSalary,
+        Integer::sum,
+        LinkedHashMap::new));
+```
+Важно помнить следующее:
+1. `null` в качестве значения приводит к `NullPointerException` (во всех перегрузках; сверить с документацией);
+2. `Collectors.toUnmodifiableMap(...)` (Java 10, сверить с документацией) возвращает неизменяемую map и тоже не принимает `null`;
+3. для группировки в коллекции значений используется `groupingBy`, а не `toMap` со склейкой списков.
+
+### teeing
+`Collectors.teeing(c1, c2, merger)` (Java 12, сверить с документацией) пропускает поток через два коллектора за один проход, а затем объединяет их результаты функцией `merger`. Это полезно, когда поток нельзя обойти дважды (одноразовый источник) или не хочется держать промежуточную коллекцию.
+```java
+record Stats(long count, int sum) {}
+
+Stats stats = users.stream().collect(Collectors.teeing(
+    Collectors.counting(),
+    Collectors.summingInt(User::getSalary),
+    Stats::new));
+```
 ### Кастомный Collector
 Нужен, когда стандартных коллекторов недостаточно (коллектор описывает supplier, accumulator, combiner и finisher):
 ```java

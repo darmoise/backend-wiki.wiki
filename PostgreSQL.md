@@ -1766,6 +1766,121 @@ COMMIT;
 
 > Для idempotent Kafka consumer делаю `processed_events(event_id PRIMARY KEY)`. В одной DB transaction сначала `INSERT ... ON CONFLICT DO NOTHING RETURNING`, потом, только при успешной вставке, `UPDATE accounts`, затем commit. Конкурентный `INSERT` ждёт исход незавершённой транзакции из-за unique index, даже на `READ COMMITTED`. При rollback первой вторая сможет обработать событие. Kafka offset подтверждаю после DB commit.
 
+## 5.7. Table-level блокировки и режимы lock
+Row-level locks (5.2) защищают отдельные строки. Table-level lock (блокировка таблицы) берётся любой командой, которая обращается к таблице, включая обычный `SELECT`. Режим блокировки зависит от команды, а совместимость режимов определяет, будут ли две сессии ждать друг друга. Блокировки таблицы держатся до конца транзакции и отдельно не снимаются.
+
+| Режим | Типичные команды |
+|---|---|
+| `ACCESS SHARE` | `SELECT` |
+| `ROW SHARE` | `SELECT FOR UPDATE`, `SELECT FOR SHARE` |
+| `ROW EXCLUSIVE` | `INSERT`, `UPDATE`, `DELETE` |
+| `SHARE UPDATE EXCLUSIVE` | `VACUUM` (без `FULL`), `ANALYZE`, `CREATE INDEX CONCURRENTLY` |
+| `SHARE` | `CREATE INDEX` (без `CONCURRENTLY`) |
+| `SHARE ROW EXCLUSIVE` | `CREATE TRIGGER`, часть форм `ALTER TABLE` (например `ADD FOREIGN KEY`; сверить с документацией) |
+| `EXCLUSIVE` | `REFRESH MATERIALIZED VIEW CONCURRENTLY` |
+| `ACCESS EXCLUSIVE` | большинство форм `ALTER TABLE`, `DROP TABLE`, `TRUNCATE`, `VACUUM FULL` |
+
+Для `REINDEX` без `CONCURRENTLY` режимы на таблицу и на индекс различаются: на таблицу берётся `SHARE` (запись блокируется, чтение нет), на сам перестраиваемый индекс `ACCESS EXCLUSIVE`. Сверить с документацией (`sql-reindex`).
+
+Матрица конфликтов в общих чертах:
+1. `ACCESS SHARE` конфликтует только с `ACCESS EXCLUSIVE`, поэтому чтение не мешает записи и обычным командам;
+2. `ROW EXCLUSIVE` не конфликтует сам с собой (параллельные `INSERT` и `UPDATE` допустимы), но конфликтует с `SHARE` и более сильными режимами;
+3. `SHARE` блокирует запись, но не чтение; два `SHARE` совместимы между собой;
+4. `ACCESS EXCLUSIVE` конфликтует со всеми режимами, включая `ACCESS SHARE`: пока он удерживается, таблица недоступна даже для `SELECT`.
+
+Пример конфликта `SHARE` с `SHARE UPDATE EXCLUSIVE` и `ROW EXCLUSIVE` разобран в 2.13: обычный `CREATE INDEX` блокирует запись, а `CONCURRENTLY` берёт более слабый режим и запись не останавливает. Таблицу из 2.13 здесь не пересказываем.
+
+Явная блокировка делается командой `LOCK TABLE orders IN SHARE MODE;`. В прикладном коде она нужна редко: обычно достаточно row-level locks или advisory lock (5.4).
+
+**Типичные ошибки table-level блокировок.**
+1. Считать `ALTER TABLE` быстрой операцией: команда берёт `ACCESS EXCLUSIVE`, и скорость самой операции не важна, если она не может получить блокировку (5.8);
+2. думать, что `SELECT` не может заблокировать DDL: `ACCESS SHARE` конфликтует с `ACCESS EXCLUSIVE`, поэтому незавершённая транзакция с одним `SELECT` задерживает `ALTER TABLE`;
+3. путать `CREATE INDEX` и `CREATE INDEX CONCURRENTLY`: первый берёт `SHARE` и блокирует запись, второй берёт `SHARE UPDATE EXCLUSIVE` и запись допускает (подробности в [2.13](PostgreSQL.md#213-создание-индекса-на-работающей-таблице-create-index-vs-concurrently)).
+
+## 5.8. Очередь блокировок при DDL
+Самый опасный эффект table-level locks состоит в том, что команда, которая ещё ждёт блокировку, уже блокирует всех остальных. Сценарий по шагам:
+1. транзакция T1 выполнила `SELECT` по таблице `orders` и осталась открытой (состояние `idle in transaction`); она держит `ACCESS SHARE` до конца транзакции;
+2. миграция запускает `ALTER TABLE orders ...` и ждёт `ACCESS EXCLUSIVE`, потому что T1 держит конфликтующий режим;
+3. новые запросы к `orders`, включая простые `SELECT`, запрашивают `ACCESS SHARE`, конфликтующий с уже ожидающим `ACCESS EXCLUSIVE`, и встают в очередь за DDL (очередь запросов блокировок обслуживается в порядке поступления, FIFO);
+4. итог: таблица остановлена для всего приложения, хотя `ALTER TABLE` ещё ничего не сделал, а T1 ничего не пишет.
+
+Корневая причина состоит в долгой или забытой транзакции: утечка соединения, внешний HTTP-вызов внутри `@Transactional`, ручная сессия в клиенте SQL (связь с 5.1.4). Серверная защита от забытых транзакций: `idle_in_transaction_session_timeout` (5.9).
+
+Внешний симптом выглядит как рост числа ожидающих потоков (pending connections) и исчерпание пула соединений, потому что все запросы к таблице зависли на блокировке и удерживают соединения. Механика пула описана в Spring-Data.md, раздел «HikariCP».
+
+Защита: выполнять DDL с коротким `lock_timeout`, чтобы миграция сдавалась вместо того, чтобы держать очередь, и повторять попытку позже (5.9).
+
+## 5.9. lock_timeout, statement_timeout и безопасные миграции
+| Параметр | Что ограничивает | Значение по умолчанию |
+|---|---|---|
+| `lock_timeout` (максимальное ожидание блокировки) | время ожидания любой блокировки одним оператором | 0 (без ограничения) |
+| `statement_timeout` (максимальная длительность оператора) | общее время выполнения оператора | 0 (без ограничения) |
+| `idle_in_transaction_session_timeout` | время простоя открытой транзакции, после которого сессия завершается | 0 (выключен) |
+
+Значения по умолчанию и семантику сверить с документацией (runtime-config-client). Задавать параметры можно на трёх уровнях: на транзакцию (`SET LOCAL`), на роль или базу (`ALTER ROLE migrator SET lock_timeout = '2s'`), через параметры подключения (`options=-c lock_timeout=2000`).
+
+Шаблон миграции начинается с короткого таймаута, значение иллюстративное:
+```sql
+BEGIN;
+SET LOCAL lock_timeout = '2s';
+ALTER TABLE orders ADD COLUMN note text;
+COMMIT;
+-- при ошибке lock_not_available: повторить позже с паузой
+```
+
+`statement_timeout` на длинный `CREATE INDEX CONCURRENTLY` или на backfill без осознанного значения не ставят: операция оборвётся и может оставить невалидный индекс.
+
+Даже metadata-only DDL (например `ADD COLUMN` без default) кратко берёт `ACCESS EXCLUSIVE` и поэтому подвержен очереди из 5.8. Быстрая операция безопасна только при коротком `lock_timeout`.
+
+Безопасные приёмы (режимы блокировок и версии сверить по docs `sql-altertable`):
+1. `ADD COLUMN` без default меняет только метаданные, но требует `ACCESS EXCLUSIVE` на короткое время, см. выше;
+2. `ADD COLUMN ... DEFAULT <константа>` не перезаписывает таблицу начиная с PostgreSQL 11 (условие: default не volatile); volatile default (`random()`, `clock_timestamp()`) перезаписывает таблицу под `ACCESS EXCLUSIVE`;
+3. `ALTER COLUMN ... TYPE` (например `int` в `bigint`) как правило перезаписывает таблицу и индексы под `ACCESS EXCLUSIVE`; безопасный план: новая колонка, backfill, переключение приложения, удаление старой (исключения без перезаписи сверить по docs);
+4. `ADD CONSTRAINT ... CHECK` или `FOREIGN KEY` с `NOT VALID`, затем отдельная команда `VALIDATE CONSTRAINT`: добавление занимает короткую блокировку, долгая проверка идёт под более слабым режимом (по docs `SHARE UPDATE EXCLUSIVE`, сверить);
+5. `SET NOT NULL` сканирует таблицу под `ACCESS EXCLUSIVE`; приём: добавить `CHECK (col IS NOT NULL) NOT VALID`, выполнить `VALIDATE CONSTRAINT`, затем `SET NOT NULL` (повторный скан пропускается при наличии валидного CHECK, PostgreSQL 12 и новее, сверить);
+6. индексы создавать через `CREATE INDEX CONCURRENTLY`: подробности и ограничения в [2.13](PostgreSQL.md#213-создание-индекса-на-работающей-таблице-create-index-vs-concurrently);
+7. backfill выполнять батчами в отдельных транзакциях, а не одним `UPDATE` на всю таблицу: один большой `UPDATE` создаёт много мёртвых версий строк (bloat, раздел 1.11), долго держит блокировки и откатывается целиком.
+
+Связь с инструментами миграций: Database-Systems.md, раздел «Миграции в production: важные практики».
+
+## 5.10. Диагностика блокировок
+Базовые источники перечислены в 5.5. Здесь даны готовые запросы.
+
+Кто кого блокирует (`pg_blocking_pids` возвращает идентификаторы процессов, которые блокируют данный):
+```sql
+SELECT a.pid,
+       a.state,
+       a.wait_event_type,
+       pg_blocking_pids(a.pid) AS blocked_by,
+       now() - a.xact_start    AS xact_age,
+       a.state_change,
+       left(a.query, 100)      AS query
+FROM pg_stat_activity a
+WHERE a.wait_event_type = 'Lock';
+```
+
+Ожидающие блокировки таблиц:
+```sql
+SELECT l.pid, l.relation::regclass AS table_name, l.mode, l.granted
+FROM pg_locks l
+WHERE l.granted = false
+  AND l.locktype = 'relation';
+```
+
+Что смотреть первым: блокирующий `pid` из `blocked_by`, затем его строку в `pg_stat_activity`. Типичный виновник: сессия в состоянии `idle in transaction` с самым старым `xact_start` (запрос по ней покажет последний выполненный `query`):
+```sql
+SELECT pid, state, xact_start, state_change, left(query, 100) AS last_query
+FROM pg_stat_activity
+WHERE state = 'idle in transaction'
+ORDER BY xact_start;
+```
+
+Крайние меры: `pg_cancel_backend(pid)` отменяет только текущий запрос и помогает при `state = 'active'`. Для сессии в `idle in transaction` текущего запроса нет, поэтому отмена не действует, а транзакция и её блокировки остаются. Если запрос был отменён внутри транзакции, она переходит в состояние aborted (`idle in transaction (aborted)`): блокировки при этом освобождаются, но соединение непригодно для работы до `ROLLBACK` от клиента. Снять блокировки сессии `idle in transaction` может только `pg_terminate_backend(pid)`: сессия завершается, транзакция откатывается. Приложение при этом получит ошибку соединения или оператора, поэтому сначала нужно понять причину и убедиться, что откат безопасен.
+
+Для постфактум-анализа включают `log_lock_waits` (в лог попадает ожидание блокировки дольше `deadlock_timeout`, по умолчанию 1 секунда; сверить с документацией). Тот же `deadlock_timeout` определяет, через сколько ожидания запускается проверка на deadlock (5.5).
+
+Проверка: PostgreSQL docs: https://www.postgresql.org/docs/current/explicit-locking.html, https://www.postgresql.org/docs/current/sql-altertable.html, https://www.postgresql.org/docs/current/sql-reindex.html, https://www.postgresql.org/docs/current/runtime-config-client.html, https://www.postgresql.org/docs/current/runtime-config-logging.html и https://www.postgresql.org/docs/current/runtime-config-locks.html .
+
 # 6. Секционирование (партиционирование)
 ## 6.1. Что такое секционирование
 Секционирование представляет собой разбиение одной логической таблицы на несколько физических секций. В PostgreSQL чаще всего используют декларативное секционирование: создается родительская partitioned table, а реальные данные лежат в дочерних partitions.

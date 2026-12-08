@@ -165,6 +165,135 @@ stubFor(get(urlEqualTo("/customers/42"))
 - идемпотентная повторная обработка;
 - сериализация и contract сообщения.
 
+## Flaky-тесты и Awaitility
+Flaky-тест (нестабильный тест) представляет собой тест, который при неизменном коде то проходит, то падает. Такие тесты подрывают доверие к CI: падения начинают игнорировать, и реальный дефект пропускается.
+
+Типичные причины:
+1. `Thread.sleep` как ожидание асинхронного результата: на медленном агенте времени не хватает, на быстром тест впустую замедляется;
+2. зависимость от текущего времени (`Instant.now()`, `LocalDate.now()`), в том числе тесты около полуночи и смены часового пояса;
+3. порядок выполнения тестов и общее изменяемое состояние (static поля, singleton, кеши);
+4. асинхронность без синхронизации (consumer, `@Async`, scheduler);
+5. общая БД между тестами и параллельный прогон;
+6. сеть и внешние сервисы.
+
+Меры:
+1. опрос условия с таймаутом вместо `sleep` (Awaitility);
+2. инъекция `Clock` вместо прямого обращения к системному времени;
+3. изоляция данных: уникальные идентификаторы на тест, очистка в `@BeforeEach`, отдельная схема или контейнер;
+4. карантин: нестабильный тест временно помечают (например `@Disabled` со ссылкой на тикет или отдельная группа прогона), чтобы он не блокировал CI, при этом дефект остаётся в трекере и не забывается.
+
+Базовое использование Awaitility (`await().atMost(...).untilAsserted(...)`) показано ниже в разделе «Тестирование @Async методов». Дополнительно полезны управление частотой опроса и сценарий с брокером.
+
+```java
+@Test
+void shouldSaveOrderAfterKafkaMessage() {
+    kafkaTemplate.send("orders", "42", "{\"id\":42,\"amount\":100}");
+
+    await()
+        .pollDelay(Duration.ofMillis(200))      // не проверять сразу
+        .pollInterval(Duration.ofMillis(100))   // частота опроса
+        .atMost(Duration.ofSeconds(10))         // общий таймаут
+        .untilAsserted(() ->
+            assertThat(orderRepository.findById(42L)).isPresent());
+}
+```
+
+Здесь тест ждёт не сам вызов, а наблюдаемый побочный эффект (запись в БД), который создаёт consumer. По истечении `atMost` Awaitility бросает `ConditionTimeoutException`. Значения `pollDelay`, `pollInterval` и перегрузки с `Duration` сверить с документацией используемой версии Awaitility.
+
+**Типичные ошибки.** Слишком большой `atMost` без `pollInterval` замедляет упавший тест; слишком маленький даёт ложные падения на нагруженном CI. Проверка внутри `untilAsserted` должна быть без побочных эффектов, так как выполняется многократно.
+
+## Тестирование идемпотентности и конкурентности
+Идемпотентность (повторное выполнение даёт тот же эффект, что и однократное) проверяется как минимум в двух плоскостях.
+
+Повторная доставка: одно и то же событие обрабатывается дважды, а эффект остаётся один (одна запись, один платёж, одно списание).
+
+```java
+@Test
+void duplicateEventProducesSingleEffect() {
+    PaymentEvent event = new PaymentEvent("evt-1", 42L, new BigDecimal("100"));
+
+    handler.handle(event);
+    handler.handle(event); // повторная доставка
+
+    assertThat(paymentRepository.countByOrderId(42L)).isEqualTo(1);
+}
+```
+
+Механизм защиты (таблица обработанных событий с `UNIQUE`, `INSERT ... ON CONFLICT DO NOTHING`) описан в PostgreSQL.md, раздел 5.6.
+
+Конкурентность: несколько потоков стартуют одновременно, после чего проверяется инвариант.
+
+```java
+@Test
+void concurrentDuplicatesCreateSingleRow() throws Exception {
+    int threads = 8;
+    ExecutorService pool = Executors.newFixedThreadPool(threads);
+    CountDownLatch ready = new CountDownLatch(threads);
+    CountDownLatch go = new CountDownLatch(1);
+    List<Future<?>> futures = new ArrayList<>();
+
+    for (int i = 0; i < threads; i++) {
+        futures.add(pool.submit(() -> {
+            ready.countDown();
+            go.await();                       // старт всех одновременно
+            handler.handle(new PaymentEvent("evt-1", 42L, BigDecimal.TEN));
+            return null;
+        }));
+    }
+    ready.await();
+    go.countDown();
+    for (Future<?> f : futures) f.get(10, TimeUnit.SECONDS);
+    pool.shutdown();
+
+    assertThat(paymentRepository.countByOrderId(42L)).isEqualTo(1);
+}
+```
+
+Для проверки на уровне БД два потока вставляют одинаковый ключ (ожидается одно нарушение `UNIQUE` либо `ON CONFLICT`) или конкурируют за строку через `SELECT FOR UPDATE` (второй ждёт первого). Такие тесты запускаются на реальном PostgreSQL в Testcontainers: H2 иначе реализует locking и уровни изоляции (см. раздел «H2 vs PostgreSQL»).
+
+Оговорка: конкурентные тесты вероятностны. Они могут пройти и при наличии гонки, поэтому их повторяют в цикле (например несколько десятков итераций) и воспринимают как повышение уверенности, а не как доказательство отсутствия гонок.
+
+## @ServiceConnection и Testcontainers в Spring Boot 3
+Начиная с Spring Boot 3.1 (сверить с документацией) `@ServiceConnection` автоматически создаёт `ConnectionDetails` из контейнера и заменяет ручную регистрацию свойств через `@DynamicPropertySource` для поддерживаемых контейнеров (PostgreSQL, Kafka, Redis, MongoDB и другие, актуальный список сверить). Зависимость: `spring-boot-testcontainers`.
+
+```java
+@Testcontainers
+@SpringBootTest
+class UserRepositoryIT {
+
+    @Container
+    @ServiceConnection
+    static PostgreSQLContainer<?> postgres = new PostgreSQLContainer<>("postgres:16");
+}
+```
+
+Свойства `spring.datasource.*` вычислять вручную не требуется. Второй вариант: контейнер как bean в тестовой конфигурации, которую можно переиспользовать в нескольких тестах.
+
+```java
+@TestConfiguration(proxyBeanMethods = false)
+class TestcontainersConfig {
+
+    @Bean
+    @ServiceConnection
+    PostgreSQLContainer<?> postgres() {
+        return new PostgreSQLContainer<>("postgres:16");
+    }
+}
+```
+
+Конфигурация подключается через `@Import(TestcontainersConfig.class)`. Пример с `@DynamicPropertySource` в разделе «Testcontainers» остаётся актуальным для контейнеров без поддержки `@ServiceConnection` и для Spring Boot до 3.1.
+
+Reuse контейнеров (повторное использование между запусками, `.withReuse(true)` и настройка `testcontainers.reuse.enable=true` в `~/.testcontainers.properties`) ускоряет локальную разработку, но на CI обычно отключается, так как состояние БД между прогонами не изолировано (сверить с документацией Testcontainers).
+
+## Контрактные тесты
+Проблема межсервисных поломок состоит в том, что провайдер меняет API (переименовал поле, убрал значение enum), а потребитель узнаёт об этом только в production или на дорогом e2e. Контрактный тест фиксирует ожидания потребителя от провайдера и проверяет их автоматически на обеих сторонах.
+
+Consumer-driven contracts (контракты, управляемые потребителем): потребитель описывает, какие запросы отправляет и какие поля ответа использует. Провайдер в своей сборке проверяет, что соблюдает все контракты потребителей. Инструменты: Pact и Spring Cloud Contract (актуальность и поддержку версий сверить с документацией). Альтернатива: контракт в виде спецификации OpenAPI и проверка обратной совместимости при изменении схемы (например сравнением версий спецификации в CI).
+
+Место в пирамиде: между unit и e2e. Контрактный тест быстрее e2e, не требует поднимать всю систему и точнее указывает, какое именно изменение сломало интеграцию. От e2e он отличается тем, что проверяет форму взаимодействия двух сервисов, а не сквозной бизнес-сценарий.
+
+Для брокеров контрактом служит схема сообщения: Avro, Protobuf или JSON Schema в Schema Registry с политикой совместимости (см. Kafka.md, раздел «Schema evolution»). Проверка совместимости схемы в CI играет ту же роль, что Pact для HTTP.
+
 ## Частые ошибки
 Типичные ошибки состоят в следующем:
 - всё тестируется через `@SpringBootTest`;

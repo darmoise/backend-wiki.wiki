@@ -1493,6 +1493,89 @@ AService -> BService -> AService
 4. выделить более узкий interface;
 5. убрать двустороннее знание сервисов друг о друге.
 
+# Обработка ошибок REST API и Problem Details
+Единый формат ошибок нужен для того, чтобы клиенты (frontend, другие сервисы) разбирали отказы одним кодом, а не угадывали структуру по каждому контроллеру. Стандартный формат описывает RFC 7807 «Problem Details for HTTP APIs», который заменён RFC 9457 в июле 2023 (сверить с документацией: https://www.rfc-editor.org/rfc/rfc9457). Медиатип ответа: `application/problem+json`.
+
+Стандартные поля тела:
+1. `type`: URI, идентифицирующий вид проблемы (по умолчанию `about:blank`);
+2. `title`: краткое название вида проблемы, не меняющееся от случая к случаю;
+3. `status`: HTTP статус;
+4. `detail`: описание конкретного случая, понятное клиенту;
+5. `instance`: URI конкретного вхождения проблемы (например путь запроса).
+
+Помимо них допускаются расширения (extension members): дополнительные поля, например `errors` или `traceId`. Коды ответов и их семантика описаны в API.md, раздел «HTTP коды».
+
+## @RestControllerAdvice и @ExceptionHandler
+`@ExceptionHandler` помечает метод, который превращает исключение в ответ. Внутри одного контроллера он действует только для него. `@RestControllerAdvice` (комбинация `@ControllerAdvice` и `@ResponseBody`) применяет обработчики глобально ко всем контроллерам, что и даёт единый формат.
+
+Порядок разрешения: выбирается обработчик с наиболее специфичным типом исключения (ближайший по иерархии). Обработчик внутри контроллера имеет приоритет над глобальным. Если два метода одного класса объявлены на один и тот же тип исключения, Spring при инициализации резолвера бросает `IllegalStateException` («Ambiguous @ExceptionHandler method mapped for ...»). Несколько advice-классов упорядочиваются через `@Order`.
+
+## ProblemDetail в Spring 6
+В Spring Framework 6 (Spring Boot 3) появился класс `ProblemDetail`, который представляет собой модель тела RFC 7807/9457. Основные элементы:
+1. `ProblemDetail.forStatusAndDetail(HttpStatus, String)` (фабрика); `forStatus(...)` без detail;
+2. `setType(URI)`, `setTitle(String)`, `setInstance(URI)`;
+3. `setProperty(String, Object)`: расширение, которое при сериализации через Jackson попадает на верхний уровень JSON, а не во вложенный объект (сверить с документацией);
+4. `ErrorResponse` (интерфейс) и `ErrorResponseException` (готовая реализация): исключение, которое само знает свой статус и `ProblemDetail`, поэтому не требует отдельного обработчика (тело `problem+json` формируется, только если зарегистрирован `ResponseEntityExceptionHandler`: собственный advice или `spring.mvc.problemdetails.enabled`; иначе стандартный резолвер выставит только статус, а тело будет стандартным для `/error`, сверить с документацией);
+5. `ResponseEntityExceptionHandler`: базовый класс advice, который обрабатывает стандартные исключения Spring MVC (неверный метод, тип контента, `MethodArgumentNotValidException` и другие) и формирует для них `ProblemDetail`.
+
+Для стандартных ошибок MVC без собственного advice включается свойство `spring.mvc.problemdetails.enabled=true` (сверить имя свойства и версию по Spring Boot reference). При включении Boot регистрирует `ResponseEntityExceptionHandler`, и стандартные отказы возвращаются как `application/problem+json`. Если свой advice уже наследует `ResponseEntityExceptionHandler`, дополнительно включать свойство не нужно.
+
+## Расширение ProblemDetail и ошибки валидации
+Доменные ошибки и ошибки валидации удобно описывать в одном advice, наследующем `ResponseEntityExceptionHandler`.
+
+```java
+@RestControllerAdvice
+class ApiExceptionHandler extends ResponseEntityExceptionHandler {
+
+    @ExceptionHandler(OrderNotFoundException.class)
+    ProblemDetail handleNotFound(OrderNotFoundException ex) {
+        ProblemDetail pd = ProblemDetail.forStatusAndDetail(
+            HttpStatus.NOT_FOUND, "Заказ не найден: " + ex.getOrderId());
+        pd.setTitle("Order not found");
+        pd.setType(URI.create("https://api.example.com/problems/order-not-found"));
+        pd.setProperty("orderId", ex.getOrderId());
+        return pd;
+    }
+
+    @Override
+    protected ResponseEntity<Object> handleMethodArgumentNotValid(
+            MethodArgumentNotValidException ex, HttpHeaders headers,
+            HttpStatusCode status, WebRequest request) {
+        ProblemDetail pd = ProblemDetail.forStatusAndDetail(
+            HttpStatus.BAD_REQUEST, "Запрос содержит некорректные поля");
+        pd.setTitle("Validation failed");
+        pd.setProperty("errors", ex.getBindingResult().getFieldErrors().stream()
+            .map(e -> Map.of("field", e.getField(), "message", String.valueOf(e.getDefaultMessage())))
+            .toList());
+        return ResponseEntity.badRequest().body(pd);
+    }
+}
+```
+
+Результат для невалидного запроса (расширение `errors` лежит рядом со стандартными полями):
+
+```json
+{
+  "type": "about:blank",
+  "title": "Validation failed",
+  "status": 400,
+  "detail": "Запрос содержит некорректные поля",
+  "instance": "/orders",
+  "errors": [{"field": "amount", "message": "must be positive"}]
+}
+```
+
+Сигнатуру переопределяемого метода (`HttpStatusCode` вместо `HttpStatus` в Spring 6) и точный состав полей ответа сверить с документацией используемой версии.
+
+Что не раскрывать клиенту: stack trace, текст SQL и сообщения драйвера, имена внутренних классов, таблиц и хостов. В `detail` попадает только то, что клиент может использовать для исправления запроса. Подробности пишутся в лог, а клиенту при необходимости отдаётся идентификатор корреляции (`traceId`) для поиска записи.
+
+## Типичные ошибки обработки исключений
+1. Ответ со статусом 200 и телом ошибки: клиенты, кеши и мониторинг ориентируются на статус, поэтому такая ошибка невидима для алертов по доле 5xx и 4xx;
+2. Разные форматы ошибок в разных контроллерах (локальные `@ExceptionHandler` рядом с глобальным advice): клиенту приходится поддерживать несколько парсеров;
+3. `detail` с внутренними данными (SQL, stack trace, имя класса): утечка информации об устройстве системы;
+4. Общий `@ExceptionHandler(Exception.class)` без логирования: ошибка превращается в аккуратный 500, а причина нигде не фиксируется, и расследование инцидента невозможно;
+5. Один статус для всего (всегда 400 или всегда 500): теряется различие между ошибкой клиента (4xx, повтор бессмыслен) и ошибкой сервера (5xx, повтор может помочь), от которого зависит retry на стороне клиента.
+
 # Источники
 1. https://spring-projects.ru/guides/lessons/lesson-2/
 2. https://habr.com/ru/articles/222579/

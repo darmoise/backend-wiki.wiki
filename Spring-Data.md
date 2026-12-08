@@ -204,6 +204,106 @@ per-pod pool size = 200 / 20 = 10
 
 Для диагностики смотрят Hikari metrics, `pg_stat_activity`, waits, locks, slow queries, `pg_stat_statements`, CPU, IO и `idle in transaction`.
 
+### Параметры HikariCP для production
+Таблица параметров выше задаёт значения по умолчанию. Здесь разобрано, как к ним подходить в production. Точные значения по умолчанию и минимальные пороги зависят от версии HikariCP: сверить с документацией (Проверка: README HikariCP, https://github.com/brettwooldridge/HikariCP).
+
+Для `maximumPoolSize` различают три подхода, которые отвечают на разные вопросы:
+1. формула избегания взаимной блокировки `Tₙ × (Cₘ − 1) + 1` (раздел «Какое количество соединений оптимально» выше): нижняя граница, при которой потоки не блокируют друг друга при вложенных соединениях;
+2. подход от возможностей БД: статья «About Pool Sizing» в Hikari wiki предлагает отправную точку `core_count * 2 + effective_spindle_count` (число ядер сервера БД и число эффективных дисковых шпинделей; сверить формулу с первоисточником). Это стартовое значение для нагрузочного теста, а не закон;
+3. бюджет соединений на весь сервис с учётом числа pod-ов (раздел «HikariCP в Kubernetes и connection budget» выше): верхняя граница, которую задаёт `max_connections` базы.
+
+Итоговый размер лежит между нижней границей из пункта 1 и верхней из пункта 3, а конкретное значение подтверждается нагрузочным тестом. Небольшой пул с очередью ожидающих потоков предпочтительнее перегрузки БД: очередь на стороне приложения дешевле, чем сотни конкурирующих backend-процессов в PostgreSQL. Увеличение пула не лечит медленные запросы: оно лишь переносит очередь в базу.
+
+Остальные параметры:
+1. `connectionTimeout` (максимальное ожидание свободного соединения): по истечении бросается `SQLTransientConnectionException`, в сообщении которого указаны `total`, `active`, `idle`, `waiting` (формат сверить для своей версии). Слишком большое значение вредно: потоки запросов накапливаются в ожидании, и сервис деградирует целиком, вместо того чтобы быстро отдать ошибку;
+2. `maxLifetime` (предельный возраст соединения): задают на несколько секунд или десятков секунд меньше, чем таймаут закрытия простаивающих соединений на стороне БД, балансировщика, сетевого оборудования или PgBouncer. Иначе пул выдаст соединение, которое уже оборвали снаружи (сверить по README);
+3. `minimumIdle` и `idleTimeout`: README рекомендует пул фиксированного размера (`minimumIdle` равен `maximumPoolSize`, значение по умолчанию). `idleTimeout` действует только при `minimumIdle` меньше `maximumPoolSize` (сверить). Динамический пул экономит соединения, но при всплеске нагрузки платит за открытие новых;
+4. `keepaliveTime` (периодическая проверка простаивающих соединений): появился в HikariCP 4.0 с умолчанием 0 (выключен), начиная с 5.1 по умолчанию 2 минуты, минимум 30 с (сверить по README Hikari для своей версии).
+
+Метрики Micrometer `hikaricp.connections.*` перечислены в Production-Incident-Troubleshooting.md, список здесь не повторяется. Смысл ключевых: `pending` (число потоков, ожидающих соединение, устойчивый рост означает нехватку соединений или их удержание), `hikaricp.connections.acquire` (время получения соединения из пула, рост опережает таймауты), `hikaricp.connections.usage` (время, которое соединение удерживается кодом, помогает найти долгие транзакции).
+
+Свойства Spring Boot (сверить по Spring Boot reference): `spring.datasource.hikari.maximum-pool-size`, `spring.datasource.hikari.connection-timeout`, `spring.datasource.hikari.max-lifetime`, `spring.datasource.hikari.leak-detection-threshold`.
+
+### Исчерпание пула: причины и диагностика
+Исчерпание пула означает, что все соединения заняты, а новые потоки ждут их до `connectionTimeout`. Причина почти всегда в том, что соединение держится дольше, чем нужно, а не в слишком маленьком числе соединений. Типичные причины:
+1. `REQUIRES_NEW` внутри транзакции: поток держит соединение внешней транзакции и просит второе. Механизм и пример разобраны в разделе «`REQUIRES_NEW`: отдельная транзакция ≠ новый поток» ниже (в нём же расчёт для `maximumPoolSize=10`), здесь не повторяются;
+2. медленный внешний вызов (HTTP, брокер) внутри `@Transactional`: соединение занято на всё время вызова;
+3. Open Session In View (раздел `open-in-view` ниже): сессия Hibernate живёт до конца обработки запроса. Удержание физического соединения зависит от режима: от `spring.jpa.open-in-view` и режима освобождения соединения Hibernate (сверить поведение для своей версии), поэтому утверждать, что соединение занято на весь запрос, нельзя. Но риск неожиданных запросов и удержания соединений при рендеринге реален;
+4. утечка соединения: `getConnection()` без закрытия (см. ниже и JDBC.md, раздел «Пул соединений»);
+5. долгие транзакции и состояние `idle in transaction`: приложение открыло транзакцию и ждёт (ответ клиента, другой сервис, пауза в коде), соединение и блокировки при этом удерживаются;
+6. всплеск нагрузки на фоне уже небольшого пула: диагностируется по `pending` и `acquire` (признаки перечислены выше в списках «Симптомы маленького pool-а» и «Симптомы слишком большого pool-а»).
+
+Причина 2 в коде. Плохо: соединение удерживается на время HTTP-вызова.
+
+```java
+@Transactional
+public void createOrder(OrderRequest request) {
+    Order order = orderRepository.save(Order.from(request));
+    paymentClient.charge(order.getId(), order.getTotal()); // медленный HTTP внутри транзакции
+    order.markPaid();
+}
+```
+
+Лучше: вызов вне транзакции, запись короткой транзакцией через `TransactionTemplate`.
+
+```java
+public void createOrder(OrderRequest request) {
+    Order order = tx.execute(status -> orderRepository.save(Order.from(request)));
+    PaymentResult result = paymentClient.charge(order.getId(), order.getTotal()); // без соединения
+    tx.executeWithoutResult(status -> orderRepository.markPaid(order.getId(), result));
+}
+```
+
+Если после внешнего вызова нужна надёжная доставка результата, применяют Transactional Outbox (Kafka.md, раздел «Transactional Outbox»). Платёж и запись в БД остаются разными системами, поэтому нужна идемпотентность вызова.
+
+Причина 4 в коде. Плохо: при исключении или раннем `return` соединение не возвращается в пул.
+
+```java
+Connection c = dataSource.getConnection();
+PreparedStatement ps = c.prepareStatement("SELECT 1");
+ps.executeQuery(); // close() не вызван: соединение утекло
+```
+
+Правильно: `try (Connection c = dataSource.getConnection(); PreparedStatement ps = c.prepareStatement(...)) { ... }`. Для пула `close()` означает возврат соединения, а не физическое закрытие.
+
+Диагностика сверх списков симптомов выше:
+1. thread dump: много потоков в `HikariPool.getConnection` означает ожидание соединения; стеки удерживающих потоков показывают, что они делают (JVM.md, раздел «Thread Dump: анализ зависаний и deadlock»);
+2. сопоставление с `pg_stat_activity`: сколько соединений в `idle in transaction`, у каких самый старый `xact_start`, кто кого блокирует (PostgreSQL.md, [раздел 5.10](PostgreSQL.md#510-диагностика-блокировок)). Много `idle in transaction` при малой нагрузке на CPU БД указывает на транзакции, которые держатся без работы.
+
+Виртуальные потоки не снимают лимит пула: они делают ожидание дешёвым, но число одновременных SQL по-прежнему ограничено `maximumPoolSize` (Java-(Asynchronous-Programming).md, раздел про virtual threads).
+
+### Утечки соединений и leakDetectionThreshold
+`leakDetectionThreshold` задаёт время удержания соединения, по превышении которого Hikari пишет в лог предупреждение со stack trace места, где соединение было получено. По умолчанию 0 (выключено), минимальное допустимое значение сверить по README (указывается 2000 мс). Параметр помогает найти код, который взял соединение и не вернул его, но это диагностика, а не лечение. Ложные срабатывания возможны на легитимно долгих транзакциях (отчёты, batch), поэтому порог подбирают выше обычной длительности операций и включают осознанно. Через `usage` и логи порога отличают утечку (соединение не возвращается никогда) от долгой работы (возвращается поздно).
+
+### Пул приложения, max_connections и PgBouncer
+Арифметика `pods × maximumPoolSize` и правило считать максимум pod-ов при autoscaling описаны выше в разделе «HikariCP в Kubernetes и connection budget» и здесь не повторяются.
+
+Каждое соединение с PostgreSQL обслуживает отдельный серверный процесс (backend), который занимает память и входит в планирование ОС (сверить формулировку по документации PostgreSQL). Поэтому `max_connections` нельзя поднимать без ограничений. При исчерпании лимита клиент получает ошибки вида `FATAL: sorry, too many clients already` или `FATAL: remaining connection slots are reserved for non-replication superuser connections` (тексты сверить для своей версии). Второе сообщение означает, что остались только слоты, зарезервированные для администраторов.
+
+Внешний пулер (PgBouncer и аналоги) нужен, когда:
+1. реплик много, и сумма пулов приложений упирается в `max_connections`;
+2. сервисы короткоживущие или масштабируются автоматически (serverless, job-ы), и постоянные пулы в каждом экземпляре неэффективны;
+3. требуется мультиплексирование: тысячи клиентских соединений на десятки серверных.
+
+### PgBouncer: режимы пулинга и prepared statements
+PgBouncer возвращает серверное соединение в пул в зависимости от режима:
+1. `session`: серверное соединение закреплено за клиентом до его отключения; экономия минимальна, поведение ближе всего к прямому подключению;
+2. `transaction`: соединение выдаётся на время одной транзакции и после `COMMIT` или `ROLLBACK` возвращается в пул; для Java-сервисов типичный выбор;
+3. `statement`: соединение возвращается после каждого оператора, многооператорные транзакции запрещены.
+
+В режиме `transaction` соседние транзакции одного клиента могут попасть на разные серверные соединения, поэтому ломается всё, что опирается на состояние сессии:
+1. `SET` без `LOCAL` (настройка останется на соединении и «протечёт» к другому клиенту);
+2. session-level advisory locks (PostgreSQL.md, раздел 5.4): блокировка привязана к соединению, а не к транзакции;
+3. `LISTEN/NOTIFY`;
+4. временные таблицы, курсоры `WITH HOLD`;
+5. prepared statements уровня сессии.
+
+Prepared statements: pgJDBC по умолчанию переходит на серверные prepared statements после `prepareThreshold` выполнений (JDBC.md, раздел «Производительность и prepare на стороне сервера»). В классической схеме transaction pooling такой statement может оказаться не на том серверном соединении, поэтому серверные prepared statements отключают (`prepareThreshold=0`). PgBouncer начиная с версии 1.21 умеет отслеживать prepared statements в transaction mode при ненулевом `max_prepared_statements` (описано на примере `pgx` в Go-Data-and-Messaging.md, раздел про PgBouncer). Совместимость конкретной версии pgJDBC с этим механизмом сверить по документациям PgBouncer и pgJDBC, без проверки не утверждать.
+
+Hikari поверх PgBouncer: размер пула приложения выбирают с учётом `default_pool_size` PgBouncer (число серверных соединений на пару база-пользователь, значение по умолчанию сверить). Пул приложения может быть больше серверного, но лишние потоки просто ждут в очереди PgBouncer, а не получают параллелизм. `maxLifetime` задаётся меньше таймаутов PgBouncer.
+
+**Типичные ошибки.** Увеличивать `maximumPoolSize` при медленных запросах: очередь переезжает в БД. Ставить большой `connectionTimeout` и получать накопление потоков вместо быстрой ошибки. Держать `maxLifetime` больше сетевых таймаутов. Включить `leakDetectionThreshold` и принимать каждое предупреждение за утечку. Использовать `SET` без `LOCAL` или session-level advisory lock за PgBouncer в режиме `transaction`.
+
 # Spring Data JPA/Hibernate
 Hibernate — это реализация JPA, которая позволяет работать с базой через Java-объекты, без необходимости писать SQL-запросы вручную.
 Spring Data JPA — это абстракция от Spring, которая позволяет использовать JPA (и, соответственно, Hibernate) через простые интерфейсы без лишнего шаблонного кода.
@@ -854,20 +954,7 @@ B откатится; A **может** закоммититься: `REQUIRES_NEW
 **Практический вывод:** выбирая `REQUIRES_NEW`, всегда оценивать не только независимость commit, но и pool sizing, locks, duration, exception propagation и операционные метрики.
 
 #### Rollback: checked vs unchecked
-По умолчанию откат происходит **только на `RuntimeException` и `Error`**. На checked exceptions — коммит:
-```java
-@Transactional
-public void createUser(User user) throws IOException {
-    userRepository.save(user);
-    throw new IOException();       // checked -> COMMIT => данные сохранятся
-}
-
-@Transactional
-public void createUser(User user) {
-    userRepository.save(user);
-    throw new IllegalStateException(); // unchecked -> ROLLBACK ✅
-}
-```
+Подробно: раздел «Rollback по умолчанию: checked vs unchecked exceptions» выше.
 
 #### @Transactional в тестах
 ```java
@@ -881,6 +968,41 @@ class UserServiceTest {
     }
 }
 ```
+
+### rollback-only и UnexpectedRollbackException
+При `REQUIRED` внутренний и внешний методы работают в одной физической транзакции. Если внутренний метод завершился исключением, правила rollback (по умолчанию `RuntimeException` и `Error`) срабатывают на границе внутреннего прокси. Физический rollback в этот момент выполнять нельзя, потому что транзакция принадлежит внешнему методу, поэтому прокси лишь помечает общую транзакцию как rollback-only. Если внешний код поймал исключение и дошёл до конца, он пытается сделать commit, и Spring бросает `UnexpectedRollbackException` («Transaction silently rolled back because it has been marked as rollback-only»).
+
+```java
+@Service
+class OrderService {
+    @Transactional
+    public void placeOrder(Order order) {
+        orderRepository.save(order);
+        try {
+            loyaltyService.addPoints(order); // REQUIRED, бросает RuntimeException
+        } catch (RuntimeException e) {
+            log.warn("points failed", e);    // исключение проглочено
+        }
+    } // commit: UnexpectedRollbackException, order не сохранён
+}
+
+@Service
+class LoyaltyService {
+    @Transactional
+    public void addPoints(Order order) { throw new IllegalStateException("no account"); }
+}
+```
+
+Решения:
+1. не глотать исключение, если внутренняя операция обязательна для результата (пусть транзакция откатится целиком и явно);
+2. `REQUIRES_NEW` во внутреннем методе: ошибка откатит только внутреннюю транзакцию. Цена: второе соединение в том же потоке и риск исчерпания пула (раздел «`REQUIRES_NEW`: отдельная транзакция ≠ новый поток» выше);
+3. `NESTED`: откат до savepoint, внешняя транзакция продолжается.
+
+Условия применимости `NESTED`: менеджер транзакций должен поддерживать savepoint. Для `DataSourceTransactionManager` (JDBC) это работает; для JPA зависит от `JpaDialect` (`HibernateJpaDialect`) и настройки `nestedTransactionAllowed` у `JpaTransactionManager`; для JTA обычно недоступно (сверить по документации Spring). Откат к savepoint возвращает состояние базы, но не состояние persistence context Hibernate: сущности, изменённые во вложенной части, остаются в контексте и могут быть сброшены позже (сверить поведение для своей версии Hibernate).
+
+Связанные абзацы про `UnexpectedRollbackException` в разделе «`REQUIRES_NEW`: отдельная транзакция ≠ новый поток» выше здесь не повторяются. Причины, по которым `@Transactional` может не сработать вообще (self-invocation, `private` и `final` методы), описаны в Spring-Boot.md, разделы «Proxy-механизм Spring» и «@PostConstruct + @Transactional: транзакция не гарантируется».
+
+**Типичные ошибки.** Данные сохранились после `IOException`: checked исключение по умолчанию не вызывает rollback (раздел «Rollback по умолчанию: checked vs unchecked exceptions» выше), нужен `rollbackFor`. `try/catch` не спас транзакцию: пометка rollback-only уже поставлена прокси внутреннего метода и не снимается перехватом. `REQUIRES_NEW` как универсальное лекарство: он требует второго соединения, и при нагрузке под потоки с внешними транзакциями пул исчерпывается.
 
 ## TransactionManager
 Он создает EntityManager, если он необходим, и осуществляет старт новой транзакции.  В зависимости от того, выполняется ли хоть одна транзакция в текущий момент или нет и параметра “propagation” у метода, аннотированного @Transactional, создается новая транзакция.
