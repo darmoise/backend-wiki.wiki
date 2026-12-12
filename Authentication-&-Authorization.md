@@ -634,6 +634,155 @@ public class SecurityConfig {
 - **@PreAuthorize не работает:** self-invocation (вызов через `this`), отсутствие `@EnableMethodSecurity`, private-метод
 - **SecurityContext в другом потоке:** `DelegatingSecurityContextAsyncTaskExecutor` или явная передача параметром
 
+# TLS и mTLS в сервисах
+## TLS и mTLS: в чём разница
+`TLS` (протокол защиты канала) обеспечивает шифрование трафика и подлинность сервера: клиент проверяет сертификат сервера. `mTLS` (взаимный TLS) добавляет проверку клиента: сервер запрашивает сертификат клиента и проверяет его по своему списку доверенных центров сертификации. Практический смысл состоит в том, что клиентом признаётся не тот, кто знает пароль или токен, а тот, у кого есть закрытый ключ с сертификатом, выпущенным доверенным центром.
+
+Где встречается: взаимодействие сервисов внутри периметра (service mesh, Istio и аналоги выполняют mTLS автоматически), интеграции банка с партнёрами и платёжными системами, доступ к Kafka и PostgreSQL по защищённому каналу. В финтехе mTLS часто требуется регламентом для межсистемных вызовов. mTLS отвечает на вопрос «какая система вызывает», а авторизация конкретного действия по-прежнему решается ролями, scope или токеном.
+
+## Handshake и цепочка доверия
+Порядок рукопожатия в общих чертах (для TLS 1.2 и 1.3 детали отличаются, сверить с документацией):
+1. `ClientHello`: клиент сообщает версию, наборы шифров, расширения (включая `SNI`, имя запрашиваемого хоста);
+2. сервер выбирает параметры и присылает свой сертификат (с промежуточными);
+3. клиент проверяет цепочку: подпись каждого звена, срок действия, соответствие имени хоста, назначение ключа, статус отзыва (если включено);
+4. при mTLS сервер отправляет `CertificateRequest`, клиент присылает свой сертификат и подтверждает владение ключом подписью;
+5. стороны согласуют сеансовые ключи и переходят к шифрованному обмену.
+
+Цепочка доверия состоит из конечного сертификата (leaf), промежуточных центров (intermediate) и корневого центра (root CA). Корневой сертификат лежит в хранилище доверия клиента. Типовая ошибка: сервер отдаёт только конечный сертификат без промежуточных, часть клиентов не может достроить цепочку и падает с `unable to find valid certification path`. Сервер должен отдавать leaf и все промежуточные, но не корневой.
+
+## SAN и проверка имени
+Имя хоста проверяется по полю `SAN` (Subject Alternative Name, список допустимых DNS и IP). Поле `CN` современными клиентами для проверки имени не используется. Если сервис вызывают по `payments.internal`, а в SAN только `payments.svc.cluster.local`, соединение отклоняется с ошибкой проверки имени (в Java для DNS-имени `No subject alternative DNS name matching <host> found`, для IP-адреса `No subject alternative names matching IP address ...`). Отключение проверки имени (`HostnameVerifier` всегда `true`) в проде недопустимо, это молчаливая дыра в безопасности. Для внутренних сервисов в SAN включают все реальные имена обращения, включая короткие имена Kubernetes и wildcard там, где это разрешено политикой.
+
+## Keystore и truststore
+Различие состоит в назначении:
+1. `keystore` хранит собственную идентичность: закрытый ключ и сертификат с цепочкой; предъявляется собеседнику;
+2. `truststore` хранит чужие доверенные сертификаты (корневые и промежуточные центры); по нему проверяется собеседник.
+
+Форматы:
+1. `PKCS12` (`.p12`, `.pfx`) является стандартом и значением по умолчанию начиная с Java 9;
+2. `JKS` является устаревшим форматом, специфичным для Java;
+3. `PEM` (текст с `-----BEGIN CERTIFICATE-----`) широко используется вне Java: nginx, Go, curl, Kubernetes secrets.
+
+Для Go (`crypto/tls`) хранилищ нет: сертификат и ключ загружаются из PEM, пул доверенных центров собирается в `x509.CertPool`, а mTLS включается через `tls.Config{Certificates, RootCAs, ClientCAs, ClientAuth: tls.RequireAndVerifyClientCert}`.
+
+## Spring Boot SSL bundles
+Начиная со Spring Boot 3.1 доступны `SSL bundles` (именованные наборы настроек keystore и truststore, которые используются клиентами и серверами; точные свойства сверить с документацией используемой версии):
+
+```yaml
+spring:
+  ssl:
+    bundle:
+      jks:
+        payments-server:
+          keystore:
+            location: file:/etc/tls/server.p12
+            password: ${TLS_SERVER_KEYSTORE_PASSWORD}
+            type: PKCS12
+          truststore:
+            location: file:/etc/tls/clients-ca.p12
+            password: ${TLS_TRUSTSTORE_PASSWORD}
+            type: PKCS12
+        payments-client:
+          keystore:
+            location: file:/etc/tls/client.p12
+            password: ${TLS_KEYSTORE_PASSWORD}
+            type: PKCS12
+          truststore:
+            location: file:/etc/tls/ca.p12
+            password: ${TLS_TRUSTSTORE_PASSWORD}
+            type: PKCS12
+      pem:
+        partner-client:
+          keystore:
+            certificate: file:/etc/tls/tls.crt
+            private-key: file:/etc/tls/tls.key
+          truststore:
+            certificate: file:/etc/tls/ca.crt
+server:
+  ssl:
+    bundle: payments-server
+    client-auth: need   # требовать клиентский сертификат (mTLS)
+```
+
+Пароли берутся из переменных окружения или секретного хранилища, а не из репозитория. Перечитывание файлов при изменении (`reload-on-update`) поддерживается и для JKS-, и для PEM-бандлов; для встроенного веб-сервера (Tomcat, Netty) оно доступно начиная со Spring Boot 3.2 (сверить с документацией). Клиентские `SSLContext`, созданные заранее, сами не перечитываются: клиенту нужно получать контекст из бандла заново или пересоздавать клиент по событию обновления.
+
+## Клиенты: RestClient, Feign, Kafka
+Исходящие вызовы используют тот же бандл:
+1. `RestClient` и `RestTemplate` получают настройки через `RestClientSsl` и `RestTemplateBuilder` (метод `.sslBundle(...)`, сверить с документацией версии);
+2. `Feign` использует HTTP-клиент, поэтому SSL настраивается у него: для `Apache HttpClient 5` в `SSLContext` из бандла (`sslBundles.getBundle("payments-client").createSslContext()`), для `OkHttp` через `sslSocketFactory`; в `spring-cloud-openfeign` есть собственные свойства, детали зависят от версии (сверить);
+3. `Kafka` в Spring Kafka и в клиенте Apache Kafka настраивается свойствами `security.protocol=SSL`, `ssl.keystore.location`, `ssl.keystore.password`, `ssl.key.password`, `ssl.truststore.location`, `ssl.truststore.password`; при `SASL_SSL` добавляется аутентификация по SASL; в более новых Spring Boot (вероятно, с 3.2, сверить с документацией) можно указать `spring.kafka.ssl.bundle`;
+4. `PostgreSQL JDBC` использует параметры `sslmode=verify-full`, `sslrootcert`, `sslcert`, `sslkey` (ключ в формате PKCS8 DER или через настройки драйвера, сверить с документацией драйвера).
+
+```java
+@Bean
+RestClient partnerClient(RestClient.Builder builder, RestClientSsl ssl) {
+    return builder
+            .baseUrl("https://partner.example.org")
+            .apply(ssl.fromBundle("partner-client"))
+            .build();
+}
+```
+
+## Ротация сертификатов без простоя
+Сертификаты имеют срок жизни (у публичных центров максимальный срок сокращается по решению CA/B Forum: 200 дней с марта 2026, затем 100 и 47 дней, сверить с актуальным графиком; у внутреннего PKI срок задаётся политикой и может быть иным, в том числе короче). Ротацию надо автоматизировать, а не делать вручную раз в год.
+
+Приёмы:
+1. выпускать новый сертификат заранее, до истечения старого (с запасом в недели);
+2. на время перехода добавлять в truststore оба центра сертификации или оба сертификата (старый и новый), чтобы обе стороны принимали обе версии;
+3. перечитывать сертификаты без перезапуска: SSL bundles с перезагрузкой, `cert-manager` в Kubernetes с обновлением секрета, sidecar или service mesh, берущие ротацию на себя;
+4. иначе выполнять rolling restart, где при перезапуске сервис подхватывает новые файлы, а балансировщик выводит инстанс из ротации корректно (graceful shutdown);
+5. после перехода убирать старый сертификат из доверия.
+
+Закрытый ключ при ротации желательно менять вместе с сертификатом, а не продлевать на старом ключе.
+
+## Истечение сертификата как причина инцидента
+Истёкший сертификат является классической причиной внезапных массовых отказов: всё работало, код не менялся, и в одну секунду все вызовы падают с `CertificateExpiredException` или `certificate has expired`. Профилактика:
+1. метрика и алерт на срок до истечения всех сертификатов (экспортёр `x509-certificate-exporter`, `blackbox_exporter`, проверка на стороне платформы), порог предупреждения за 30, 14 и 7 дней;
+2. календарь и владелец у каждого сертификата, включая сертификаты партнёров и корневые центры;
+3. автоматическое продление (ACME, cert-manager, внутренний PKI);
+4. проверка не только leaf, но и промежуточных и корневых сертификатов;
+5. runbook: как быстро выпустить и выкатить новый сертификат.
+
+Симптомы при разборе: ошибки handshake в логах клиента и сервера, рост 5xx на границе, резкий обрыв входящего трафика от конкретного партнёра. Часы на хостах влияют на проверку срока, рассинхронизация времени (NTP) тоже даёт `certificate not yet valid`.
+
+## Диагностика: openssl и keytool
+Типовые команды:
+
+```bash
+# Что отдаёт сервер: цепочка, срок, SAN, версия протокола
+openssl s_client -connect host:443 -servername host -showcerts
+
+# Проверка mTLS: клиент с сертификатом
+openssl s_client -connect host:443 -cert client.crt -key client.key -CAfile ca.crt
+
+# Срок и SAN сертификата из файла
+openssl x509 -in cert.pem -noout -subject -issuer -dates -ext subjectAltName
+
+# Проверка цепочки
+openssl verify -CAfile ca.crt -untrusted intermediate.crt leaf.pem
+
+# Содержимое хранилищ Java
+keytool -list -v -keystore client.p12 -storetype PKCS12
+keytool -importcert -alias partner-ca -file ca.crt -keystore truststore.p12
+
+# Запрос через curl с клиентским сертификатом
+curl -v --cert client.crt --key client.key --cacert ca.crt https://host/health
+```
+
+Для Java полезен флаг отладки `-Djavax.net.debug=ssl:handshake` (очень многословный, включать временно).
+
+## Типичные ошибки handshake
+1. `PKIX path building failed` / `unable to find valid certification path`: клиент не доверяет цепочке; нужного центра нет в truststore либо сервер не прислал промежуточный сертификат;
+2. `No subject alternative DNS name matching <host> found` (для IP: `No subject alternative names matching IP address`): имя хоста отсутствует в SAN;
+3. `certificate expired` или `not yet valid`: срок или рассинхронизация часов;
+4. `certificate_required` (TLS 1.3) или `bad_certificate` при mTLS: клиент не прислал сертификат; `unknown_ca` или `certificate_unknown` (Java часто шлёт его): сервер не доверяет издателю клиентского сертификата;
+5. `handshake_failure`: не нашлось общих версий протокола или наборов шифров (например, сервер требует TLS 1.2 и выше, а клиент старый);
+6. `unrecognized_name`: проблемы с SNI при нескольких виртуальных хостах;
+7. `keystore was tampered with, or password was incorrect`: неверный пароль или формат хранилища;
+8. путаница keystore и truststore: ключ положен в truststore, а доверенный центр в keystore.
+
+Порядок разбора: проверить сеть и порт, затем `openssl s_client` с обеих сторон (что реально отдаётся), срок и SAN, цепочку, затем доверие (truststore), затем версии протокола. Сверять надо то, что действительно используется процессом: путь к хранилищу и права доступа к файлам внутри контейнера.
+
 # Источники
 1. https://gist.github.com/zmts/802dc9c3510d79fd40f9dc38a12bccfc
 2. https://habr.com/ru/companies/doubletapp/articles/764424/

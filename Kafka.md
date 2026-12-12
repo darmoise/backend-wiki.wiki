@@ -912,6 +912,306 @@ spring:
 6. `DefaultErrorHandler` должен разделять retryable и non-retryable errors;
 7. consumer должен быть идемпотентным.
 
+# Spring Kafka: AckMode, commit и rebalance на практике
+Раздел дополняет «Spring Kafka concurrency», «Auto commit и manual ack» и «Rebalance»: здесь собрана связка настроек listener container, которую обычно спрашивают на собеседовании по Spring Boot 3.x.
+
+## Как устроен @KafkaListener
+`@KafkaListener` регистрирует listener container, созданный `ConcurrentKafkaListenerContainerFactory`. Container представляет собой обертку над `KafkaConsumer`: он сам вызывает `poll()`, передает records в метод и делает commit offset-ов согласно `AckMode`.
+
+Практические свойства:
+1. один `KafkaConsumer` не потокобезопасен, поэтому `ConcurrentMessageListenerContainer` создает `concurrency` дочерних контейнеров, у каждого свой consumer и свой поток;
+2. метод listener выполняется в потоке consumer-а, поэтому долгая обработка блокирует `poll()` и упирается в `max.poll.interval.ms`;
+3. `concurrency` больше числа partitions бесполезен (подробнее в разделе «Spring Kafka concurrency»);
+4. имя группы задается в `groupId` или в `spring.kafka.consumer.group-id`; разные сервисы с одним `groupId` будут делить сообщения между собой, а не получать копии.
+
+## AckMode
+`AckMode` определяет, когда container делает commit offset-ов.
+
+| AckMode | Когда commit | Практический смысл |
+|---|---|---|
+| `BATCH` (по умолчанию) | После обработки всех records, полученных одним `poll()` | Меньше commit-ов; при падении повторяется весь batch |
+| `RECORD` | После каждого успешно обработанного record | Меньше повторов, больше commit-ов |
+| `TIME`, `COUNT`, `COUNT_TIME` | По времени или числу records | Редко нужны для критичной обработки |
+| `MANUAL` | После вызова `ack.acknowledge()`, commit откладывается до конца batch | Явный контроль, но commit не мгновенный |
+| `MANUAL_IMMEDIATE` | Сразу при вызове `ack.acknowledge()` | Явный контроль в момент после бизнес-действия |
+
+Важные детали:
+1. при `AckMode.MANUAL` и `MANUAL_IMMEDIATE` метод принимает параметр `Acknowledgment`;
+2. container сам выставляет `enable.auto.commit=false`, но в явном виде это значение стоит зафиксировать в конфигурации (проверить по версии spring-kafka, сверить с документацией);
+3. commit offset-а после успешной обработки дает at-least-once: падение между бизнес-действием и commit приводит к повтору;
+4. commit до обработки дает at-most-once и потерю сообщения при падении, поэтому для платежей не используется;
+5. если метод выбросил исключение, container не коммитит offset и передает ошибку в `CommonErrorHandler`; после успешного recoverer (например, публикации в DLT) `DefaultErrorHandler` коммитит offset обработанной записи (`ackAfterHandle=true` по умолчанию).
+
+```java
+@KafkaListener(topics = "transfer-commands", groupId = "transfers-service")
+public void handle(ConsumerRecord<String, TransferCommand> record, Acknowledgment ack) {
+    transferService.process(record.key(), record.value()); // транзакция БД внутри
+    ack.acknowledge(); // commit offset только после commit БД
+}
+```
+
+## Rebalance: eager и cooperative
+Классический eager rebalance (`RangeAssignor`, `RoundRobinAssignor`) отзывает все partitions у всех consumer-ов и раздает заново: на время rebalance вся группа не читает. `CooperativeStickyAssignor` перераспределяет только те partitions, которые действительно переезжают, остальные consumer-ы продолжают работу. Переход с eager на cooperative требует двух rolling-перезапусков, так как стратегии должны быть совместимы (сверить с документацией для своей версии клиента).
+
+Static membership (`group.instance.id`) позволяет pod-у перезапуститься и вернуть те же partitions без rebalance, если он вернулся раньше `session.timeout.ms`. В Kubernetes для этого нужен стабильный идентификатор, например имя pod-а в StatefulSet.
+
+## ConsumerRebalanceListener
+`ConsumerRebalanceListener` вызывается при отзыве и назначении partitions. В Spring Kafka `ConsumerAwareRebalanceListener` является интерфейсом, который расширяет `ConsumerRebalanceListener` и дает доступ к `Consumer`; регистрируется listener через `ContainerProperties.setConsumerRebalanceListener`.
+
+Типичное применение:
+1. в `onPartitionsRevoked` дозавершить обработку и закоммитить offset-ы текущих records;
+2. в `onPartitionsAssigned` инициализировать локальное состояние или кэш;
+3. логировать и считать метрики rebalance.
+
+Для идемпотентной обработки с проверкой в БД такой listener обычно не нужен: повторная доставка после rebalance безопасна, потому что дубль отсекается по ключу сообщения.
+
+## Что сказать на собеседовании про listener container и commit
+1. Consumer не потокобезопасен, `concurrency` создает несколько consumer-ов в одном процессе, и их сумма по pod-ам не должна превышать число partitions;
+2. Для платежей: `enable.auto.commit=false`, `MANUAL_IMMEDIATE` или `RECORD`, commit строго после commit транзакции БД;
+3. Дубли после rebalance неизбежны, поэтому обработка идемпотентна, а не «мы коммитим вовремя»;
+4. Долгая обработка приводит к превышению `max.poll.interval.ms`, rebalance и повторной обработке: лечится меньшим `max.poll.records`, ускорением БД, а не только ростом таймаута;
+5. `CooperativeStickyAssignor` и static membership уменьшают паузы при деплоях.
+
+# Spring Kafka: ошибки, retry topics и DLT
+Раздел дополняет «Retry, poison messages и DLT» и «Spring Kafka DefaultErrorHandler». Базовый пример `DefaultErrorHandler` с `DeadLetterPublishingRecoverer` уже приведен выше, здесь разобраны детали.
+
+## BackOff и классификация исключений
+По умолчанию `DefaultErrorHandler` делает `seek` на упавшую запись и все оставшиеся записи из полученного batch, выдерживает паузу `BackOff`, после чего новый `poll()` возвращает ту же запись. Повтор без нового `poll()` (обработка на месте) включается только через `setSeekAfterError(false)`. Пауза между попытками задается `BackOff`.
+
+| BackOff | Поведение |
+|---|---|
+| `FixedBackOff(interval, maxAttempts)` | Фиксированная пауза, ограниченное число повторов |
+| `ExponentialBackOff(initial, multiplier)` | Растущая пауза; нужно задать `maxInterval` и `maxElapsedTime` |
+| `ExponentialBackOffWithMaxRetries` | Экспоненциальная пауза с лимитом числа повторов (сверить с документацией по версии) |
+
+Правила классификации:
+1. по умолчанию часть исключений считается not retryable (например `DeserializationException`, `MessageConversionException`, `ClassCastException`, `NoSuchMethodException`), список зависит от версии;
+2. `addNotRetryableExceptions` пополняет список, `addRetryableExceptions` включает повтор для конкретных типов;
+3. исключение из listener оборачивается в `ListenerExecutionFailedException`, классификатор смотрит на причину (cause);
+4. not retryable ошибка сразу уходит в recoverer, без пауз.
+
+Blocking retry держит partition: пока идут повторы, остальные records этой partition ждут. В режиме по умолчанию (seek и новый `poll()`) в `max.poll.interval.ms` должны укладываться одна пауза `BackOff` и время обработки; при `setSeekAfterError(false)` в этот лимит входит сумма всех пауз. Суммарное время повторов определяет, как долго простаивает partition, поэтому `BackOff` на DefaultErrorHandler делают коротким (секунды, до десятков секунд), а долгие паузы переносят в retry topics.
+
+## Poison pill и ErrorHandlingDeserializer
+Poison pill (сообщение, которое невозможно десериализовать) без защиты вызывает исключение внутри `poll()`, consumer застревает на одном offset и бесконечно падает. `ErrorHandlingDeserializer` оборачивает настоящий десериализатор и ловит ошибку. Для record-listener контейнер видит заголовок ошибки и сразу передает `DeserializationException` в error handler, сам listener не вызывается; `DefaultErrorHandler` отправляет запись в DLT как not retryable. Только batch-listener получает запись со значением `null` и заголовком ошибки.
+
+```yaml
+spring:
+  kafka:
+    consumer:
+      key-deserializer: org.springframework.kafka.support.serializer.ErrorHandlingDeserializer
+      value-deserializer: org.springframework.kafka.support.serializer.ErrorHandlingDeserializer
+      properties:
+        spring.deserializer.key.delegate.class: org.apache.kafka.common.serialization.StringDeserializer
+        spring.deserializer.value.delegate.class: org.springframework.kafka.support.serializer.JsonDeserializer
+```
+
+## DeadLetterPublishingRecoverer и DLT
+`DeadLetterPublishingRecoverer` публикует исчерпавшую попытки запись в другой topic. По умолчанию `DeadLetterPublishingRecoverer` публикует в `<topic>.DLT` (как в примерах выше), а `@RetryableTopic` по умолчанию использует суффиксы `-retry` и `-dlt`. Это два разных механизма с разными именами, поэтому имя DLT лучше задать явно, а число partitions в DLT сделать не меньше исходного topic (иначе при адресации «та же partition» публикация упадет).
+
+В заголовки записи Spring добавляет:
+1. `kafka_dlt-original-topic`, `kafka_dlt-original-partition`, `kafka_dlt-original-offset`;
+2. `kafka_dlt-exception-fqcn`, `kafka_dlt-exception-message`, `kafka_dlt-exception-stacktrace`;
+3. `kafka_dlt-original-timestamp`.
+
+Точные имена заголовков сверить с документацией используемой версии.
+
+## @RetryableTopic: non-blocking retry
+`@RetryableTopic` создает цепочку retry topics, например `orders-retry-0`, `orders-retry-1` и итоговый `orders-dlt`. Неуспешное сообщение публикуется в retry topic с задержкой, а основная partition продолжает двигаться вперед.
+
+```java
+@RetryableTopic(
+    attempts = "4",
+    backoff = @Backoff(delay = 5_000, multiplier = 3.0, maxDelay = 120_000),
+    dltStrategy = DltStrategy.FAIL_ON_ERROR,
+    exclude = { ValidationException.class }
+)
+@KafkaListener(topics = "payment-events", groupId = "payments")
+public void handle(PaymentEvent event) { service.process(event); }
+
+@DltHandler
+public void dlt(PaymentEvent event, @Header(KafkaHeaders.RECEIVED_TOPIC) String topic) {
+    alerting.deadLetter(topic, event);
+}
+```
+
+Свойства подхода:
+1. порядок сообщений по ключу теряется: событие B (offset 101) может быть обработано раньше события A (offset 100), которое ушло на retry;
+2. для сущностей, где важен порядок (баланс, статусы платежа), нужна проверка версии или состояния в consumer-е, иначе используется blocking retry;
+3. retry topics увеличивают число topics и partitions, а в кластере с политикой запрета автосоздания topics их нужно создавать заранее (или настраивать `autoCreateTopics`);
+4. `DltStrategy`: `FAIL_ON_ERROR` (ошибка в DLT handler не зацикливает сообщение), `ALWAYS_RETRY_ON_ERROR`, `NO_DLT`;
+5. задержка реализуется паузой partition retry topic, а не `Thread.sleep`.
+
+## Blocking и non-blocking retry
+| Критерий | Blocking (`DefaultErrorHandler`) | Non-blocking (`@RetryableTopic`) |
+|---|---|---|
+| Порядок по ключу | Сохраняется | Теряется |
+| Влияние на partition | Блокирует до исхода | Не блокирует |
+| Подходит для | Коротких сбоев, строгого порядка | Долгих сбоев downstream, независимых событий |
+| Сложность | Низкая | Выше: topics, мониторинг |
+
+## Переобработка DLT
+DLT представляет собой не помойку, а очередь для разбора. Порядок работы:
+1. алерт на рост сообщений в DLT и на возраст самого старого сообщения;
+2. анализ причины по заголовкам (баг, плохие данные, недоступный downstream);
+3. исправление кода или данных;
+4. replay: отдельный инструмент или временный consumer, который читает DLT и публикует записи обратно в исходный topic (с сохранением ключа, чтобы вернуть то же распределение по partitions);
+5. обработка идемпотентна, поэтому повторное воспроизведение безопасно; без идемпотентности replay дублирует платежи.
+
+Метрики для DLT: число сообщений за период, возраст, разбивка по типу исключения, lag consumer-а DLT, число успешных replay.
+
+## Что сказать на собеседовании про ошибки и DLT
+1. Ошибки делю на retryable и not retryable; poison pill не должен блокировать partition (`ErrorHandlingDeserializer` и сразу DLT);
+2. Blocking retry короткий и сохраняет порядок; для долгих сбоев `@RetryableTopic`, но порядок по ключу теряется, и это нужно компенсировать версией в consumer-е;
+3. В DLT сохраняется оригинальный topic, partition, offset и причина; DLT мониторится алертом;
+4. Replay из DLT возможен только при идемпотентной обработке;
+5. Пока идет blocking retry, partition простаивает; между poll-ами должны укладываться пауза и время обработки (`max.poll.interval.ms`).
+
+# Spring Kafka: гарантии доставки в платежном сервисе
+Раздел собирает практическую схему для сервиса переводов. Теория semantics описана выше в разделах «Delivery semantics», «Exactly-once в Kafka», «Kafka transactions и PostgreSQL», «Transactional Outbox».
+
+## Producer: настройки надежной отправки
+| Параметр | Значение для платежей | Смысл |
+|---|---|---|
+| `acks` | `all` | Подтверждение от всех in-sync реплик |
+| `enable.idempotence` | `true` | Брокер отсекает дубли повторной отправки одного producer-а в рамках partition |
+| `retries` | большое значение (по умолчанию очень большое) | Повторы при временных ошибках |
+| `delivery.timeout.ms` | например 120000 | Общий лимит на доставку с учетом повторов |
+| `max.in.flight.requests.per.connection` | не больше 5 при idempotence | Порядок сохраняется при повторах |
+| `min.insync.replicas` (на topic) | 2 при `replication.factor=3` | Без нее `acks=all` теряет смысл |
+
+Идемпотентный producer защищает только от дублей, вызванных ретраями одного producer-сессии. Он не защищает от повторной отправки после перезапуска приложения: для этого нужны Outbox и идемпотентный consumer.
+
+## Транзакционный producer и EOS
+Для `transactional.id` в Spring задается `spring.kafka.producer.transaction-id-prefix`. Тогда `KafkaTemplate` работает в транзакции, а `KafkaTransactionManager` и `isolation.level=read_committed` у consumer-а дают exactly-once для цепочки «прочитать из Kafka, обработать, записать в Kafka» внутри одного кластера.
+
+Границы:
+1. EOS не охватывает PostgreSQL: запись в БД и в Kafka атомарно не коммитятся (разобрано в разделе «Kafka transactions и PostgreSQL»);
+2. внешние HTTP-вызовы остаются вне транзакции Kafka;
+3. EOS добавляет задержку и сложность, поэтому для сервисов с БД выбирают схему «at-least-once плюс идемпотентный consumer».
+
+## Идемпотентный consumer с таблицей inbox
+Схема в одной транзакции PostgreSQL:
+
+```sql
+CREATE TABLE processed_messages (
+    message_id   uuid NOT NULL,
+    consumer     text NOT NULL,
+    processed_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (message_id, consumer)
+);
+```
+
+```java
+@Transactional
+public void process(UUID messageId, TransferCommand cmd) {
+    int inserted = jdbc.update("""
+        INSERT INTO processed_messages(message_id, consumer) VALUES (?, ?)
+        ON CONFLICT (message_id, consumer) DO NOTHING""", messageId, "transfers");
+    if (inserted == 0) return; // дубль, бизнес-логику не повторяем
+    transferRepository.apply(cmd); // бизнес-изменение в той же транзакции
+}
+```
+
+Свойства:
+1. `INSERT ... ON CONFLICT DO NOTHING` атомарен: конкурентный дубль на другом consumer-е будет ждать commit первого и затем пропустится;
+2. ключ берется из `message-id` в заголовке или из бизнес-ключа (`paymentId`, `Idempotency-Key` клиента), а не из `topic:partition:offset`, потому что offset меняется при replay и при переносе в retry topic;
+3. запись в inbox и бизнес-изменение откатываются вместе, поэтому нет состояния «пометили обработанным, но не выполнили»;
+4. commit offset выполняется после commit транзакции; если он не прошел, повтор отсекается inbox;
+5. таблицу нужно чистить по сроку (partition по дате или job), срок хранения больше максимального окна повторной доставки и replay из DLT.
+
+## Порядок и partition key
+Порядок гарантирован только внутри partition, поэтому все события одного платежа или одного счета должны иметь одинаковый key.
+
+1. `paymentId` как key: порядок событий конкретного платежа, равномерное распределение;
+2. `accountId` как key: порядок операций по счету (списания и зачисления), риск hot partition для очень активных счетов;
+3. смена числа partitions меняет отображение key на partition, поэтому порядок в переходный период не гарантируется.
+
+## Дубли при rebalance
+После rebalance record, обработанный прежним владельцем partition, но не закоммиченный, будет доставлен новому. Уменьшение окна (cooperative assignor, меньше `max.poll.records`, commit в `onPartitionsRevoked`) снижает число дублей, но не убирает их. Убирает только идемпотентный consumer: inbox, уникальные ограничения, условные обновления вида `UPDATE ... WHERE status = 'NEW'`.
+
+## Outbox: polling publisher и Debezium
+Producer-сторона описана в разделе «Transactional Outbox». Для сервиса переводов выбор такой:
+1. polling publisher: проще, нужен claim через `FOR UPDATE SKIP LOCKED` и индекс по не отправленным строкам, задержка равна интервалу опроса;
+2. Debezium (CDC по WAL PostgreSQL): низкая задержка, нет нагрузки опросом, но нужны логическая репликация, слот репликации и мониторинг его отставания (неподтвержденный слот раздувает WAL);
+3. в обоих случаях гарантия at-least-once, поэтому событие содержит `eventId`, по которому consumer отсекает дубли.
+
+## Что сказать на собеседовании про гарантии доставки
+1. Надежный producer: `acks=all`, idempotence, `min.insync.replicas=2`, `delivery.timeout.ms`;
+2. Между БД и Kafka нет общей транзакции: Outbox на отправке и идемпотентный consumer на приеме;
+3. Идемпотентность: уникальный ключ сообщения и запись в inbox в одной транзакции с бизнес-изменением;
+4. Key по `paymentId` или `accountId` дает порядок внутри сущности; есть риск hot partition;
+5. EOS Kafka решает задачу внутри Kafka, но не заменяет идемпотентность при записи во внешнюю БД.
+
+# Spring Kafka: тестирование
+Уровни тестов consumer-ов и producer-ов:
+1. unit-тест бизнес-логики без Kafka: listener вызывается как обычный метод;
+2. интеграционный тест с Testcontainers: настоящий брокер в Docker;
+3. `@EmbeddedKafka` (spring-kafka-test): брокер в процессе JVM, быстрее старта, но менее похож на прод;
+4. контрактные тесты схемы сообщения (Schema Registry, Pact для сообщений).
+
+## Testcontainers KafkaContainer
+Класс `org.testcontainers.containers.KafkaContainer` (образ `cp-kafka`) в Testcontainers 1.20 и выше помечен deprecated. Альтернативы: `org.testcontainers.kafka.KafkaContainer` (образ `apache/kafka`) и `ConfluentKafkaContainer` (сверить с документацией для своей версии). В примере ниже показан классический вариант.
+
+```java
+@SpringBootTest
+@Testcontainers
+class TransferConsumerIT {
+
+    @Container
+    @ServiceConnection
+    static KafkaContainer kafka = new KafkaContainer(DockerImageName.parse("confluentinc/cp-kafka:7.6.0"));
+
+    @Container
+    @ServiceConnection
+    static PostgreSQLContainer<?> pg = new PostgreSQLContainer<>("postgres:16");
+
+    @Autowired KafkaTemplate<String, TransferCommand> template;
+    @Autowired JdbcTemplate jdbc;
+
+    @Test
+    void duplicateMessageProcessedOnce() {
+        var cmd = new TransferCommand(...);
+        // ключ дедупликации берется из бизнес-ключа paymentId; если он берется из заголовка message-id,
+        // оба send должны явно ставить один и тот же заголовок, иначе дубли получат разные id
+        template.send("transfer-commands", cmd.paymentId().toString(), cmd);
+        template.send("transfer-commands", cmd.paymentId().toString(), cmd); // дубль
+
+        await().atMost(Duration.ofSeconds(10)).untilAsserted(() ->
+            assertThat(jdbc.queryForObject(
+                "select count(*) from transfers where payment_id = ?", Integer.class, cmd.paymentId())).isEqualTo(1));
+    }
+}
+```
+
+Детали:
+1. `@ServiceConnection` (Spring Boot 3.1 и выше) автоматически подставляет адрес контейнера в свойства; версии образов сверить с документацией;
+2. асинхронность проверяется через Awaitility (`await().untilAsserted`), а не через `Thread.sleep`;
+3. сценарии, которые стоит покрыть: дубль сообщения, poison pill в DLT, исключение listener и повтор, сообщение с невалидным payload, порядок по ключу;
+4. DLT проверяется отдельным тестовым consumer-ом, читающим `<topic>.DLT` (для `DeadLetterPublishingRecoverer`) или `<topic>-dlt` (для `@RetryableTopic`);
+5. контейнер брокера лучше делать статическим и переиспользовать между тестами для скорости.
+
+## EmbeddedKafka
+`@EmbeddedKafka(partitions = 3, topics = {"transfer-commands"})` поднимает брокер внутри JVM. Свойство `spring.kafka.bootstrap-servers=${spring.embedded.kafka.brokers}` направляет приложение на него. Минус: поведение отличается от настоящего брокера (версии, KRaft и ZooKeeper-режимы), поэтому для критичных сценариев надежнее Testcontainers.
+
+## Что сказать на собеседовании про тесты Kafka
+1. Интеграционные тесты на Testcontainers с настоящими Kafka и PostgreSQL;
+2. Асинхронные проверки через Awaitility;
+3. Обязательные сценарии: дубль, poison pill, retry, DLT;
+4. Контракт сообщения проверяется отдельно (схема или Pact), чтобы изменение producer-а не ломало consumer.
+
+# Внутренняя обертка caldera-kafka-lib
+`caldera-kafka-lib` относится к внутренним библиотекам работодателя: открытой документации у нее нет, и ее устройство в этой wiki не описано. Разумное предположение состоит в том, что это обертка над Spring Kafka с едиными настройками для сервисов (десериализация, DLT, идемпотентность, метрики, трассировка).
+
+Что имеет смысл уточнить на собеседовании:
+1. какие настройки библиотека навязывает по умолчанию (`AckMode`, `concurrency`, `acks`, `enable.idempotence`);
+2. как реализованы retry и DLT (blocking, retry topics, имя DLT, формат заголовков);
+3. есть ли готовый механизм идемпотентности (inbox) или он остается на сервисе;
+4. как устроен Outbox и кто отвечает за публикацию;
+5. как делается replay из DLT и какие метрики доступны.
+
+Честный ответ кандидата: общие механизмы Spring Kafka знаю и могу объяснить, детали внутренней обертки уточню в команде.
+
 # Приоритизация сообщений
 Kafka не является брокером с классическими priority queues. Если требуется ускоренно обрабатывать отдельный класс событий, обычно используют отдельный topic.
 
